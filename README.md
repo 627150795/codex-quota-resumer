@@ -1,102 +1,58 @@
-# Codex Quota Resumer
+# Codex 自动续跑 V2
 
-给 **Windows + Codex Desktop** 用的本地小工具：当 Codex 额度快用完或已经用完时，帮你备份待继续的任务，等额度恢复后自动投回同一个 Codex 线程。
+Windows 中文托盘工具。它检查当前账号下的本地 Codex 交互会话，在确认某一轮因额度中断、额度重新可用且你没有手动接管后，向原会话发送一条继续指令。不需要填写线程 ID。
 
-它还带一个右下角托盘 watcher：Codex Desktop 打开时自动启动，Codex 关闭后自动停下；点托盘图标可以看当前等待重投的任务。
+![面板示例，使用模拟数据](assets/panel-preview.png)
 
-**English Summary:** A local Windows helper for Codex Desktop. It backs up pending messages near quota limits and replays them after quota recovers. This is not an official stable Codex automation API.
+## 启动
 
-## 它能做什么
+1. 在 Windows 上安装并登录 Codex 桌面版。使用支持 `thread/turns/list` 和 `ordinaryUsageAllowed` 的 Codex CLI，推荐 Node.js 24，最低 22.13。优先使用桌面版自带的 Node 和 CLI，无需安装 npm 依赖。
+2. 从 V1 升级时，先退出旧托盘并用旧目录里的卸载脚本停用旧启动项。两版不能同时托管同一个任务。V2 不重投旧版备份。
+3. 完整解压，双击 **start.cmd**。关闭窗口后继续在托盘运行。再次双击启动文件可以打开面板。右键托盘图标可以退出。
 
-- 监控一个指定的 Codex 线程。
-- 额度接近用完时备份你后续发的任务。
-- 额度恢复后自动把任务发回原线程。
-- 支持 Windows 通知和托盘图标。
-- 本地保存日志，方便排查问题。
+**首次启动**时，最近 7 天内已有的额度中断列为「待核对」。先点击「打开会话」确认是否仍需继续，再点「加入队列」或「忽略」。启用后新发生的明确额度中断会自动排队。时间不明的记录需要核对。
 
-## 使用前准备
+## 如何操作
 
-需要：
+| 操作 | 效果 |
+| --- | --- |
+| 暂停续跑 | 继续发现和记录中断，不再提交新指令。暂停状态会保留到下次启动。 |
+| 刷新 / 立即检查 | 重新检查会话和额度，保留所有发送前检查。 |
+| 取消 / 忽略 | 不再自动处理这次中断，不会删除会话。 |
+| 打开会话 | 通过 Codex 的本地链接打开原会话，需要 Windows 已注册该协议。 |
+| 历史记录 | 查看续跑轮次完成、取消、已被接管或已归档的记录。 |
+| 退出自动续跑 | 停止接收新任务，已提交且仍在执行的轮次结束后再关闭后台。 |
 
-- Windows 11
-- Codex Desktop 已安装并能正常登录
-- Node.js 可用
-- Codex CLI 可用
-
-先确认：
-
-```powershell
-node --version
-codex --version
-```
-
-如果 `codex --version` 不存在，请先安装或修复 Codex CLI。
-
-## 安装
+如需登录 Windows 时自动启动，在程序目录中执行以下命令。安装后请保持目录位置不变。
 
 ```powershell
-git clone https://github.com/627150795/codex-quota-resumer.git
-cd codex-quota-resumer
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-watcher-startup.ps1
 ```
 
-也可以直接下载 ZIP，解压后进入项目目录。
-
-## 获取 threadId
-
-`threadId` 是你要自动续跑的 Codex 线程 ID。
-
-推荐从 Codex Desktop 里复制当前线程链接，再用 PowerShell 提取：
+下面的命令仅移除 V2 启动项，保留队列。要同时结束监控，请从托盘退出。
 
 ```powershell
-$url = Read-Host "Paste Codex thread link"
-[regex]::Matches($url, "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") | ForEach-Object Value
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall-watcher-startup.ps1
 ```
 
-不要把真实 `threadId` 发到公开截图、公开仓库或群里。
+## 什么时候发送
 
-## 手动启动
+- 默认每 20 秒分页检查当前账号下所有未归档的本地交互会话，结合更新时间、会话文件修改时间与定期复查读取最新一轮。子代理、临时会话、挂接线程、非交互批处理和仅在云端的会话不在范围内。
+- 仅处理带用户输入、且失败或中断原因为 `usageLimitExceeded` 或 `rateLimitExceeded` 的最新轮次。已完成、正在运行、普通断网、主动停止或没有明确错误码的会话不会自动排队。程序退出或电脑休眠期间的中断会在下次运行时补查，前提是它仍是最新一轮。
+- 同时检查主、次额度窗口和服务端的普通用量许可。有排队任务时通常每分钟复查，重置时间临近会提前唤醒。未知、读数冲突或请求失败时不发。不会切账号、购买额度或消耗重置券。
+- 发送前复查账号、归档状态和最新轮次。每次仅启动一个续跑轮次，向原线程发送固定中文继续指令，要求先核实已有进度。再次因额度失败时保留队列并退避。多次出现额度许可和实际失败相互冲突时暂停该项，交给你确认。
+- 已发送、消息可见和轮次完成分别处理。以对应轮次的最终状态为准。超时或发送中崩溃后核对轮次 ID 或客户端消息 ID，无法确认时保留「待核对」，不会靠超时自动重发。审批和交互问题不会自动同意，请回原会话人工处理。
+- 续跑会使用当前账号额度，沿用本机 Codex 的权限设置。它会在原线程开始新一轮，无法恢复中断时的进程内存。完成表示该轮正常结束，不能证明整个项目已验收。桌面端与插件并发操作之间仍有短暂竞态，请先暂停再手动接管重要操作。
+
+## 本地数据与排查
+
+数据位于 `%LOCALAPPDATA%\CodexQuotaResumer\v2`。队列保存在 `queue.sqlite`，由单个后台进程独占写入。面板只读 `dashboard.json`，通过 `commands` 提交操作。记录包括会话标题、标识、额度和任务状态，标题可能包含敏感内容。没有另存原始消息正文和附件。不要把数据目录上传或同步到共享盘。
+
+如果面板没有会话或提示未登录，请检查 Codex 桌面版账号和 CLI 版本。可将环境变量 `CODEX_RESUMER_CLI` 设为指定的 codex.exe 完整路径，退出托盘后重新启动。额度许可长期未知时请更新 CLI。V2 依赖 [Codex App Server](https://developers.openai.com/codex/app-server/) 当前的实验性接口。
+
+在源码目录下可以执行只读诊断和离线测试。诊断只输出会话数、额度是否可判断、近期中断数和异常提示，不会发送任务。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -ThreadId "你的 Codex threadId"
+node .\codex-quota-resumer.mjs --check
+node --test
 ```
-
-## 安装托盘 watcher
-
-想让它登录 Windows 后常驻，并随 Codex Desktop 自动启停：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-watcher-startup.ps1 -ThreadId "你的 Codex threadId"
-```
-
-卸载：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall-watcher-startup.ps1
-```
-
-## 数据和隐私
-
-默认数据目录：
-
-```text
-.codex-quota-resumer/
-```
-
-里面可能包含任务内容、线程 ID、日志和图片副本。不要把这个目录上传 GitHub，也不要放在 OneDrive、Dropbox、iCloud、公司共享盘等会自动同步的位置。
-
-## 限制
-
-- 这个工具依赖当前可用的 `codex app-server --stdio`，不是 OpenAI 官方承诺稳定的自动化接口。
-- 一个 watcher 默认绑定一个 `threadId`。
-- 多窗口同时打开时，它只判断 Codex Desktop 是否运行，不判断当前激活窗口是哪条线程。
-- 自动重投成功只代表 user message 已发回线程，后续回复是否完整仍取决于当时额度、网络和模型状态。
-
-## 快速自检
-
-推广或安装前建议确认：
-
-- `node --version` 和 `codex --version` 正常。
-- 手动启动命令能跑起来。
-- watcher 安装后右下角能看到托盘图标。
-- 托盘菜单能打开日志。
-- 卸载脚本能删除启动项。

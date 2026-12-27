@@ -1,13 +1,4 @@
-param(
-  [Parameter(Mandatory = $true)]
-  [string]$ThreadId
-)
+param([switch]$Hidden)
 
-$ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $Root
-
-node .\codex-quota-resumer.mjs `
-  --thread-id $ThreadId `
-  --data-dir .\.codex-quota-resumer `
-  --high-risk-percent 95
+$ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'watch-codex.ps1') -Hidden:$Hidden
