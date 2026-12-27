@@ -23,7 +23,10 @@ function rig(all = true) {
       r.calls.push(method);
       if (method === 'account/read') return { account: { type: 'chatgpt' }, userId: r.account };
       if (method === 'thread/list') {
-        assert.equal(p.currentAccountOnly, true);
+        if (!p.currentAccountOnly) {
+          assert.ok(r.state.follow);
+          assert.equal(p.includedThreadIds.length, 1);
+        } else if (r.onlyLocal) return { data: [] };
         const data = r.threads.filter(t => !!t.archived === p.archived && (!p.includedThreadIds || p.includedThreadIds.includes(t.id)));
         const i = Number(p.cursor || 0);
         return { data: data.slice(i, i + 1), nextCursor: i + 1 < data.length ? String(i + 1) : null };
@@ -371,4 +374,93 @@ test('an unloaded Desktop turn without an end timestamp is held until it has a r
   r.latest.a = turn('work','completed',null,r.time);
   await r.tick();
   assert.equal(r.sends.length,1);
+});
+
+test('follow transfers an automatic job across restart and rechecks local history once', async () => {
+  const r = rig();
+  r.quota = limits(false);
+  await r.tick();
+  pick(r, 'followOn');
+  pick(r, 'reserve');
+  assert.equal(r.state.jobs.length, 1);
+  assert.equal(r.job.manual, false);
+  r.restart();
+  r.account = 'B';
+  r.onlyLocal = true;
+  r.quota = limits(true);
+  await r.tick();
+  assert.equal(r.job.owner, r.service.owner);
+  assert.equal(r.sends[0].input[0].text, continuation);
+  r.account = 'test';
+  await r.tick();
+  assert.equal(r.sends.length, 1);
+});
+
+test('a watched turn hits its limit between account scans', async () => {
+  const r = rig();
+  r.latest.a = turn('initial','inProgress',null,null);
+  await r.tick();
+  pick(r,'followOn');
+  await r.tick();
+  r.account = 'B';
+  r.onlyLocal = true;
+  r.latest.a = turn('initial');
+  await r.tick();
+  await r.tick();
+  assert.equal(r.sends.length, 1);
+});
+
+test('manual cross-account booking respects original schedule unless quota interrupted', async () => {
+  for (const limited of [false,true]) {
+    const r = rig(false);
+    if (!limited) r.latest.a = turn('done','completed',null);
+    await r.tick();
+    pick(r,'followOn');
+    pick(r,'reserve');
+    r.account = 'B';
+    r.quota = limits(true);
+    r.quota.rateLimits.primary.resetsAt = 1900;
+    await r.tick();
+    assert.equal(r.sends.length, limited ? 1 : 0);
+    await r.tick(200);
+    assert.equal(r.sends.length, 1);
+    assert.equal(r.sends[0].input[0].text, '继续');
+  }
+});
+
+test('no transfer by default, after opt-out, on changed history or an inaccessible thread', async () => {
+  for (const mode of ['default','off','missing','different','blocked']) {
+    const r = rig();
+    r.quota = limits(false);
+    await r.tick();
+    if (mode !== 'default') pick(r,'followOn');
+    r.account = 'B';
+    await r.tick();
+    if (mode === 'off') pick(r,'followOff');
+    if (mode === 'missing') r.threads = [];
+    if (mode === 'different') r.latest.a = turn('new','completed',null);
+    if (mode !== 'blocked') r.quota = limits(true);
+    await r.tick(80);
+    assert.equal(r.sends.length, 0, mode);
+    if (mode === 'off') {
+      r.account = 'test';
+      await r.tick();
+      assert.equal(r.sends.length, 1);
+    }
+  }
+});
+
+test('a missing acknowledgement never transfers, even if the same turn appears on B', async () => {
+  const r = rig();
+  await r.tick();
+  pick(r,'followOn');
+  r.timeout = true;
+  await r.tick();
+  assert.equal(r.job.status,'review');
+  r.account = 'B';
+  await r.tick();
+  pick(r,'reserve');
+  await r.tick(100);
+  assert.equal(r.state.jobs.length, 1);
+  assert.equal(r.sends.length, 1);
 });

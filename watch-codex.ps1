@@ -2,16 +2,25 @@
     [switch]$Hidden,
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA 'CodexQuotaResumer\v2'),
     [string]$PreviewPath,
-    [switch]$PreviewAuto
+    [switch]$PreviewAuto,
+    [switch]$Bundled,
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, System.Windows.Forms, System.Drawing
+$instance = 'Local\CodexQuotaResumerV2'
+if ($SelfTest) {
+    $Hidden = $true
+    $instance += ".Check.$PID"
+    $DataDir = Join-Path ([IO.Path]::GetTempPath()) ('CodexQuotaResumer-check-' + [guid]::NewGuid().ToString('N'))
+    $deadline = [datetime]::UtcNow.AddSeconds(65)
+}
 $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
 $snapshot = Join-Path $DataDir 'dashboard.json'
 $commands = Join-Path $DataDir 'commands'
 $panel = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'assets\panel.xaml')))
-$ui = @{}
+$ui = @{ Follow=$panel.FindName('Follow') }
 foreach ($control in 'Status','Badge','Refresh','Banner','Alert','Primary','Secondary','Auto','Manual','Hint','Jobs','Empty','Scan','ToggleAuto','ModeTitle','ModeHelp','Pending','QueueTitle','Search','Placeholder','Conversations','Recent','QueuedScroll') {
     $ui[$control] = $panel.FindName($control)
 }
@@ -106,6 +115,8 @@ function Set-View {
     $ui.Status.Foreground = $colors[0]
     $ui.Badge.Background = $colors[1]
     $ui.Refresh.IsEnabled = -not $stale
+    $ui.Follow.IsChecked = [bool]$data.follow
+    $ui.Follow.IsEnabled = -not $stale -and $data.online -and $null -ne $data.follow
     $ui.Alert.Text = $ui.Alert.ToolTip = $warnings -join '  ·  '
     $ui.Banner.Visibility = if ($warnings.Count) { 'Visible' } else { 'Collapsed' }
     $ui.Primary.Content = Get-Usage $data.quota.primary '主窗口'
@@ -150,12 +161,12 @@ function Set-View {
 if ($PreviewPath) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $data = @{
-        online=$true; lastScanAt=$now; owner='demo'; automatic=$true
+        online=$true; lastScanAt=$now; owner='demo'; automatic=[bool]$PreviewAuto; follow=[bool]$PreviewAuto
         threads=@(
             @{ title='修复行情数据接口'; project='TradingAgents'; status='inProgress'; canReserve=$true; updatedAt=$now }
             @{ title='完善看板筛选与导出'; project='Dashboard'; status='completed'; pending='已预约'; updatedAt=$now-900 }
             @{ title='整理发布说明'; project='Codex'; status='completed'; canReserve=$true; updatedAt=$now-1800 }
-            @{ title='核对数据同步日志'; project='Sync'; status='quota'; pending='全自动处理中'; updatedAt=$now-3600 }
+            @{ title='核对数据同步日志'; project='Sync'; status='quota'; canReserve=$true; updatedAt=$now-3600 }
         )
         quota=@{
             allowed=$true; checkedAt=$now
@@ -167,6 +178,12 @@ if ($PreviewPath) {
             @{ title='核对数据同步日志'; manual=$false; status='waiting'; detail='已识别额度中断，正在复查' }
         )
     }
+    if ($PreviewAuto) {
+        $data.jobs = @($data.jobs[1])
+        $data.jobs[0].detail = '等待额度恢复'
+        $data.quota.allowed = $false
+        $data.quota.primary.usedPercent = 100
+    } else { $data.jobs = @($data.jobs[0]) }
     Set-View
     $size = [Windows.Size]::new(800,720)
     $panel.Measure($size)
@@ -227,7 +244,8 @@ function Sync-Dashboard {
         if (-not $process -and $now -ge $script:restartAt) {
             $script:restartAt = $now + 30
             $node = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin\node.exe'
-            if (-not [IO.File]::Exists($node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
+            if ($Bundled) { $node = Join-Path $PSScriptRoot 'runtime\node.exe' }
+            elseif (-not [IO.File]::Exists($node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
             $entry = Join-Path $PSScriptRoot 'codex-quota-resumer.mjs'
             $argsList = '"{0}" --data-dir "{1}"' -f $entry,$DataDir.TrimEnd('\')
             $script:worker = Start-Process -FilePath $node -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
@@ -257,9 +275,9 @@ function Sync-Dashboard {
 }
 
 # A second launch brings the existing panel to the front.
-$showSignal = [Threading.EventWaitHandle]::new($false,'AutoReset','Local\CodexQuotaResumerV2.Show')
+$showSignal = [Threading.EventWaitHandle]::new($false,'AutoReset',"$instance.Show")
 $created = $false
-$mutex = [Threading.Mutex]::new($true,'Local\CodexQuotaResumerV2.Panel',[ref]$created)
+$mutex = [Threading.Mutex]::new($true,"$instance.Panel",[ref]$created)
 if (-not $created) {
     if (-not $Hidden) { [void]$showSignal.Set() }
     $showSignal.Dispose()
@@ -303,7 +321,17 @@ try {
         }
     })
     $tray.ContextMenuStrip = $menu
-    $tray.Visible = $true
+    $tray.Visible = -not $SelfTest
+    $ui.Follow.Add_Click({
+        $enable = $ui.Follow.IsChecked
+        $ui.Follow.IsChecked = [bool]$data.follow
+        if ($enable) {
+            $answer = [Windows.MessageBox]::Show($window,'开启后，每次切换账号都会将待续跑任务交给新账号，原会话内容可能发送到新账号或工作区，并消耗其额度。仅在你有权共享这些内容时开启。确定开启吗？',$window.Title,'YesNo','Warning','No')
+            if ($answer -ne 'Yes') { return }
+        }
+        $action = if ($enable) { 'followOn' } else { 'followOff' }
+        if (Write-Command $action @{owner=$data.owner}) { $ui.Follow.IsEnabled = $false }
+    })
     foreach ($name in 'Auto','Manual') {
         $ui[$name].Add_Click({ param($sender,$ev) $script:tabName = $sender.Name; Set-View })
     }
@@ -340,11 +368,25 @@ try {
     $timer.Add_Tick({
         if ($showSignal.WaitOne(0)) { Show-Panel }
         Sync-Dashboard
+        if ($SelfTest -and ($data.online -or [datetime]::UtcNow -ge $deadline)) {
+            $size = [Windows.Size]::new(800,720)
+            $panel.Measure($size)
+            $panel.Arrange([Windows.Rect]::new($size))
+            foreach ($tab in 'Auto','Manual') {
+                $ui[$tab].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                $panel.UpdateLayout()
+            }
+            $script:passed = $data.online -and -not $stale -and -not $data.automatic -and -not $data.jobs.Count -and $ui.Follow.IsEnabled -and $ui.Conversations.Items.Count -eq $data.threadCount
+            $menu.Items[1].PerformClick()
+        }
     })
     Sync-Dashboard
     if (-not $Hidden) { Show-Panel }
     $timer.Start()
     [Windows.Threading.Dispatcher]::Run()
+    if ($SelfTest) {
+        if (-not $worker.WaitForExit(15000) -or -not $passed) { throw 'Self-test failed' }
+    }
 } finally {
     if ($timer) { $timer.Stop() }
     if ($tray) { $tray.Dispose() }
@@ -352,5 +394,10 @@ try {
     if ($iconBitmap) { $iconBitmap.Dispose() }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
+    if ($SelfTest -and $worker -and $worker.HasExited) {
+        foreach ($file in 'dashboard.json','queue.sqlite','queue.sqlite-journal') { [IO.File]::Delete((Join-Path $DataDir $file)) }
+        [IO.Directory]::Delete($commands)
+        [IO.Directory]::Delete($DataDir)
+    }
     $showSignal.Dispose()
 }

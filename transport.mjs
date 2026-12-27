@@ -46,6 +46,10 @@ export class CodexClient {
     return session.call(method, params, timeoutMs);
   }
 
+  reconnect() {
+    this.#session?.stop(failure('ECLOSED', '重新读取登录状态'));
+  }
+
   close() {
     this.#closed = true;
     this.#session?.stop(failure('ECLOSED', '客户端已关闭'));

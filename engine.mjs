@@ -91,7 +91,7 @@ export class Resumer {
     for (const t of this.threads.values()) {
       const last = this.cache.get(t.id);
       if (!last?.id || !last.user || !last.activity || last.activity < this.clock() - DAY) continue;
-      const job = this.jobs.find(j => j.threadId === t.id && activeJob(j));
+      const job = this.state.jobs.find(j => j.threadId === t.id && activeJob(j));
       rows.push({
         threadId: t.id, title: titleOf(t), project: t.cwd ? basename(t.cwd) : '',
         updatedAt: last.activity, turnId: last.id, status: last.status,
@@ -124,12 +124,30 @@ export class Resumer {
 
   command(action, target) {
     if (action === 'quit') { this.quitting = true; return; }
-    if (action === 'refresh') { this.nextQuota = 0; return; }
+    if (action === 'refresh') { this.nextQuota = this.reconnectAt = 0; return; }
     if (!this.owner || target?.owner !== this.owner) return;
     if (action === 'reserve') return this.reserve(target);
-    if (action === 'autoOn' && !this.automatic) {
+    if (action === 'followOn') {
+      this.state.follow = this.owner;
+      if (this.automatic) {
+        this.state.watched = Object.fromEntries(this.threadRows().filter(t => t.status === 'inProgress')
+          .map(t => [t.threadId, { owner: this.owner, turnId: t.turnId }]));
+      }
+    } else if (action === 'followOff') {
+      delete this.state.follow;
+      delete this.state.watched;
+      for (const j of this.jobs.filter(j => waiting(j) && j.origin)) {
+        if (!j.manual && this.automatic) this.state.autoSince[j.origin] ??= this.clock();
+        j.owner = j.origin;
+        j.detail = '已关闭跨账号续跑，等待原账号复查';
+        delete j.origin;
+      }
+      this.threads.clear();
+      this.cache.clear();
+    } else if (action === 'autoOn' && !this.automatic) {
       this.state.autoSince[this.owner] = this.clock();
     } else if (action === 'autoOff') {
+      delete this.state.watched;
       delete this.state.autoSince[this.owner];
       for (const job of this.jobs.filter(j => !j.manual && waiting(j))) {
         this.change(job, 'cancelled', '已关闭全自动');
@@ -182,7 +200,7 @@ export class Resumer {
   }
 
   // Each failed source turn owns exactly one entry, including after cancellation.
-  observe(thread, turn) {
+  observe(thread, turn, allowNew = true) {
     if (!turn?.id) return;
     const active = this.jobs.filter(j => j.threadId === thread.id);
     for (const job of active) {
@@ -207,9 +225,9 @@ export class Resumer {
         }
       }
     }
-    if (!isQuota(turn) || !hasUser(turn)) return;
-    if (active.some(j => j.sourceId === turn.id || j.previousId === turn.id || j.resultId === turn.id
-        || turn.items.some(i => j.clientId && i.clientId === j.clientId))) return;
+    if (!allowNew || !isQuota(turn) || !hasUser(turn)) return;
+    if (this.state.jobs.some(j => j.threadId === thread.id && (j.sourceId === turn.id || j.previousId === turn.id || j.resultId === turn.id
+        || turn.items.some(i => j.clientId && i.clientId === j.clientId)))) return;
 
     if (!this.automatic || !turn.completedAt || turn.completedAt <= this.state.autoSince[this.owner]
         || turn.completedAt < this.clock() - DAY) return;
@@ -249,15 +267,35 @@ export class Resumer {
   }
 
   event(method, params) {
-    const job = this.jobs.find(j => j.threadId === params?.threadId && tracking(j));
+    const job = this.state.jobs.find(j => j.threadId === params?.threadId && tracking(j));
     if (!job) return;
     if (method === 'turn/completed' && params.turn?.id && params.turn.id === job.resultId) this.result(job, params.turn);
     if (method === 'approval') this.change(job, 'review', '需要你在原会话中处理审批或补充信息', { final: true });
   }
 
   async scan() {
+    // A long-lived app-server may keep the previous desktop login in memory.
+    if (!this.reconnectAt || this.clock() >= this.reconnectAt) {
+      this.reader.reconnect?.();
+      this.reconnectAt = this.clock() + 60;
+    }
     const owner = await this.account();
     if (owner !== this.owner) {
+      const previous = this.state.follow;
+      if (previous && previous !== owner) {
+        for (const j of this.state.jobs.filter(j => j.owner === previous && waiting(j) && !j.sentAt)) {
+          j.origin ??= previous;
+          j.owner = owner;
+          j.dueAt = null;
+          j.detail = '账号已切换，正在核对会话与额度';
+        }
+        if (this.state.autoSince[previous]) {
+          this.state.autoSince[owner] = this.state.autoSince[previous];
+          delete this.state.autoSince[previous];
+        }
+        this.state.follow = owner;
+        this.save();
+      }
       this.owner = owner;
       this.threads.clear();
       this.cache.clear();
@@ -276,6 +314,21 @@ export class Resumer {
     } while (cursor);
     this.threads = listed;
     const pending = new Set(this.jobs.filter(j => waiting(j) || tracking(j)).map(j => j.threadId));
+    // Only look up specific opted-in queue entries outside the account's normal list.
+    const watched = this.state.watched || {};
+    const localOnly = new Set();
+    const extra = new Set([...Object.keys(watched), ...this.jobs.filter(j => j.origin && (waiting(j) || tracking(j))).map(j => j.threadId)]);
+    for (const threadId of extra) {
+      if (!this.state.follow || listed.has(threadId)) continue;
+      const { data } = await this.reader.request('thread/list', {
+        ...listParams, currentAccountOnly: false, includedThreadIds: [threadId],
+      });
+      const local = data.find(t => t.id === threadId && interactive(t));
+      if (local && this.state.follow) {
+        listed.set(local.id, local);
+        localOnly.add(local.id);
+      }
+    }
     let skipped = 0;
     for (const thread of listed.values()) {
       const stamp = signature(thread);
@@ -292,7 +345,22 @@ export class Resumer {
           this.workers.delete(thread.id);
         }
         const turn = await this.latest(thread.id);
-        this.observe(thread, turn);
+        if (isQuota(turn)) {
+          for (const j of this.jobs.filter(j => j.origin && j.manual && waiting(j) && j.threadId === thread.id && j.sourceId === turn.id)) {
+            if (!j.sawLimit) this.change(j, 'waiting', '原任务因额度中断，等待当前账号额度', { sawLimit: true });
+          }
+        }
+        const prior = watched[thread.id];
+        if (prior && prior.owner !== owner && prior.turnId !== turn?.id && !pending.has(thread.id)) {
+          listed.delete(thread.id);
+          continue;
+        }
+        this.observe(thread, turn, !localOnly.has(thread.id) ||
+          (!!this.state.follow && prior?.turnId === turn?.id));
+        if (prior && prior.owner !== owner && this.state.follow) {
+          const match = this.jobs.find(j => waiting(j) && j.threadId === thread.id && j.sourceId === prior.turnId);
+          if (match && !match.origin) { match.origin = prior.owner; this.save(); }
+        }
         const recent = Math.max(thread.updatedAt, stamp.mtime) > this.clock() - 3600;
         this.cache.set(thread.id, {
           key: stamp.key, until: this.clock() + (recent ? 90 : 3600),
@@ -312,7 +380,22 @@ export class Resumer {
         for (const j of this.jobs.filter(j => j.threadId === id && (waiting(j) || tracking(j)))) {
           this.change(j, 'superseded', '会话已归档');
         }
+      } else {
+        for (const j of this.jobs.filter(j => j.origin && waiting(j) && j.threadId === id)) {
+          this.change(j, 'waiting', '当前账号无法读取原会话，请切回原账号');
+        }
       }
+    }
+    if (this.state.follow && this.automatic) {
+      const next = {};
+      for (const id of listed.keys()) {
+        const row = this.cache.get(id);
+        if (localOnly.has(id) && watched[id]?.turnId !== row?.id) continue;
+        if (row?.user && row.status === 'inProgress' && row.activity >= this.clock() - DAY) {
+          next[id] = watched[id]?.turnId === row.id ? watched[id] : { owner, turnId: row.id };
+        }
+      }
+      if (JSON.stringify(next) !== JSON.stringify(watched)) { this.state.watched = next; this.save(); }
     }
     this.lastScanAt = this.clock();
     this.notice = skipped ? skipped + ' 个会话暂时无法读取，将重试' : '';
@@ -321,27 +404,31 @@ export class Resumer {
 
   async submit(job) {
     const threadId = job.threadId;
-    const ready = () => waiting(job) && !this.quitting && (job.manual
+    const ready = () => waiting(job) && job.owner === this.owner && (!job.origin || this.state.follow) && !this.quitting && (job.manual
       ? job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
     const worker = this.worker();
     try {
-      if (await this.account(worker) !== job.owner) throw new Error('执行账号已切换，暂缓续跑');
+      if (await this.account(worker) !== job.owner) {
+        this.reconnectAt = this.nextQuota = 0;
+        return;
+      }
       const { thread } = await worker.request('thread/resume', { threadId, excludeTurns: true });
       if (thread?.id !== threadId || busy(thread) || !ready()) return;
       // Re-check independently of the worker's in-memory copy, as Desktop may
       // have started another turn while we were waiting or resuming.
       if (!await this.readQuota() || await this.account() !== job.owner) return;
-      if (job.manual && !job.sawLimit) {
+      if (job.manual && !job.sawLimit && !job.origin) {
         const window = this.quota[job.window];
         if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
       }
-      const { data } = await this.reader.request('thread/list', { ...listParams, includedThreadIds: [threadId] });
+      const { data } = await this.reader.request('thread/list', { ...listParams, currentAccountOnly: !job.origin, includedThreadIds: [threadId] });
       const current = data.find(t => t.id === threadId);
       if (!current || !interactive(current) || busy(current)) return;
       const last = await this.latest(threadId);
       if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
+      if (await this.account(worker) !== job.owner || !ready()) return;
       const clientId = 'resumer-v2-' + job.sourceId;
       // Persist intent BEFORE writing to the pipe. A missing ack is ambiguous.
       this.change(job, 'submitting', '正在发送续跑指令', { sentAt: this.clock(), clientId });

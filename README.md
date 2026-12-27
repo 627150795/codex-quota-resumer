@@ -2,7 +2,7 @@
 
 在 Windows 托盘里管理 Codex 任务。你可以预约指定会话在下次额度刷新后继续，也可以开启全自动，让因额度耗尽而中断的任务在恢复后接着跑。
 
-[下载 Windows 版 ZIP](https://github.com/627150795/codex-quota-resumer/archive/refs/heads/main.zip) · [快速启动](#快速启动) · [手动预约](#手动预约) · [全自动](#全自动) · [常见问题](#常见问题)
+**[下载 Windows x64 单文件 EXE](https://github.com/627150795/codex-quota-resumer/releases/latest/download/CodexQuotaResumer-win-x64.exe)** · [版本说明与 SHA-256](https://github.com/627150795/codex-quota-resumer/releases/latest) · [快速启动](#快速启动) · [跨账号续跑](#跨账号续跑) · [常见问题](#常见问题)
 
 | 你想做什么 | 选择哪个面板 | 什么时候发送 |
 | --- | --- | --- |
@@ -13,11 +13,13 @@
 
 ## 快速启动
 
-1. 在 Windows 上安装并登录 Codex 桌面版。助手优先使用桌面版自带的 Node.js 和 Codex CLI。Node.js 最低需要 22.13，推荐 24。无需安装 npm 依赖。
-2. [下载 ZIP](https://github.com/627150795/codex-quota-resumer/archive/refs/heads/main.zip)，完整解压到固定目录，双击 **`start.cmd`**。无需复制会话 ID。
+1. 在 Windows 10/11 x64 上安装并登录 Codex 桌面版。需要可用的 Codex CLI、Windows PowerShell 5.1 和 .NET Framework 4.8。
+2. [下载 EXE](https://github.com/627150795/codex-quota-resumer/releases/latest/download/CodexQuotaResumer-win-x64.exe)，双击启动。EXE 内置 Node.js，首次运行会将程序文件解压到 `%LOCALAPPDATA%\CodexQuotaResumer\app`。文件未签名，Windows 可能提示未知发布者，可用 `Get-FileHash .\CodexQuotaResumer-win-x64.exe` 对照发布页的 SHA-256。
 3. 等面板显示「已连接」。在**近 24 小时**的任务中按会话标题、项目名或会话 ID 搜索，再选择续跑方式。
 
-关闭窗口后助手会留在系统托盘。点击托盘图标或再次双击 `start.cmd` 可打开面板。要停止监控，请右键托盘图标选择「退出自动续跑」。
+关闭窗口后助手会留在系统托盘。点击托盘图标或再次双击 EXE 可打开面板。要停止监控，请右键托盘图标选择「退出自动续跑」。
+
+也可[下载源码 ZIP](https://github.com/627150795/codex-quota-resumer/archive/refs/heads/main.zip)，完整解压后双击 `start.cmd`。源码版需要 Node.js 22.13 或更高版本，优先使用 Codex 自带的 Node.js。
 
 > **从旧版升级**　先退出旧托盘。用过 V1 开机启动的用户，请先在旧目录运行旧版的卸载脚本，避免两个版本同时提交。新版首次启用时全自动默认关闭，旧版自动收集的历史中断不会进入手动队列。
 
@@ -39,6 +41,14 @@
 
 **关闭全自动** 会取消尚未提交的自动任务，保留手动预约。已经发出的指令不会被撤回。两张截图均由实际面板使用示例数据渲染。
 
+## 跨账号续跑
+
+默认关闭。**在原账号 A 上勾选右上角「跨账号续跑」并确认，再切换到 B。** 如果已经切到了 B，先切回 A，让助手读到原队列。助手会定期重连 Codex，点「刷新」可以提前检查。切换前请确认原任务已经在队列中，或已被全自动监控。
+
+- B 可用且能恢复原会话时，因额度中断的任务可直接接着跑。普通手动预约仍等到预约时间。B 的额度也用完时继续等待。
+- 开启的全自动会跟随账号切换。已发送、正在执行或未确认送达的任务不会转交重发。关闭跨账号续跑后，已转交但仍在等待的任务退回原账号。
+- 原会话上下文可能发送到新账号或工作区，并消耗其额度。仅在所有登录账号都获准处理这些内容时开启。助手不会代你登录、切换账号或复制会话。若 Codex 不允许恢复原会话，请切回原账号。
+
 ## 常见问题
 
 ### 额度条为什么是空的？
@@ -59,7 +69,7 @@
 
 ### 如何设置开机启动？
 
-在解压目录打开 PowerShell，运行以下命令。安装后请保持目录位置不变。
+EXE 版可将程序快捷方式放入 Windows 的 `shell:startup` 文件夹。源码版在解压目录打开 PowerShell，运行以下命令。安装后请保持目录位置不变。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-watcher-startup.ps1
@@ -82,6 +92,8 @@ node .\codex-quota-resumer.mjs --check
 ```
 
 ## 本地数据与测试
+
+在源码根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\build.ps1` 可构建 EXE。脚本校验 Node.js 官方压缩包的 SHA-256，输出到 `work\windows`。运行 `CodexQuotaResumer-win-x64.exe --self-test` 会用独立空队列检查面板、后台连接和退出流程，不向真实会话发送消息。
 
 队列和面板快照保存在 `%LOCALAPPDATA%\CodexQuotaResumer\v2`。其中的 `queue.sqlite` 和 `dashboard.json` 可能包含会话标题、标识、项目名和额度状态。助手不另存原始消息正文或附件。请勿上传这个目录，分享面板截图前请遮挡私人信息。
 

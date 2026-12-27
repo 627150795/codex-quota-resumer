@@ -38,7 +38,7 @@ if (values.check) {
     try {
       store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic,
         threadCount: threads.length, lastScanAt: service.lastScanAt,
-        owner: service.owner, threads,
+        owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
         quota: service.quota, jobs: jobs.reverse() });
     } catch (error) {

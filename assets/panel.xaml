@@ -103,6 +103,7 @@
         </StackPanel>
       </Border>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <CheckBox x:Name="Follow" Content="跨账号续跑" VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="0,0,18,0" ToolTip="切换账号后，用新账号的额度继续原会话。仅在信任所有登录账号时开启。"/>
         <Button x:Name="Refresh" Margin="0,0,9,0">
           <StackPanel Orientation="Horizontal">
             <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0"/>
