@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CodexClient } from './transport.mjs';
-import { Resumer, now } from './engine.mjs';
+import { Resumer, now, describeFailure } from './engine.mjs';
 import { openStore } from './store.mjs';
 
 const { values } = parseArgs({ options: { 'data-dir': { type: 'string' }, check: { type: 'boolean' } } });
@@ -32,11 +32,11 @@ if (values.check) {
   let online = false;
   function publish() {
     const threads = service.threadRows();
-    const jobs = service.jobs.filter(j => ['waiting', 'submitting', 'running', 'review'].includes(j.status))
-      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual }) =>
-        ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual }));
+    const jobs = service.jobs.filter(j => ['waiting', 'submitting', 'queued', 'running', 'review'].includes(j.status))
+      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt }) =>
+        ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic,
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.1',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
@@ -66,7 +66,7 @@ if (values.check) {
         await service.tick();
         online = true;
         failures = 0;
-        nextScan = Math.min(nextScan, service.nextQuota);
+        nextScan = Math.min(nextScan, service.nextQuota, service.nextRetry);
       } catch (error) {
         if (error.code?.toString().startsWith('ERR_SQLITE')) throw error;
         online = false;
@@ -74,7 +74,8 @@ if (values.check) {
         service.nextQuota = 0;
         const delay = Math.min(300, 10 * 2 ** Math.min(5, failures++));
         nextScan = now() + delay;
-        service.notice = error.message + '，' + delay + ' 秒后重试';
+        service.notice = (error.stage ? describeFailure(error) : '后台检查失败，请检查 Codex 登录与连接') + '，' + delay + ' 秒后重试';
+        store.record({ at: now(), status: '后台检查失败', detail: service.notice, attempt: failures, dueAt: nextScan });
       }
       publish();
     }

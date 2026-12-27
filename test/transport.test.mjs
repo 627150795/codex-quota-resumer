@@ -133,3 +133,15 @@ test('redacts RPC and protocol errors, including malformed frames', async t => {
   app.stdout.write('secret\n');
   await assert.rejects(list, error => error.code === 'EPROTO' && !error.stack.includes('secret'));
 });
+
+test('classify missing rollout without exposing paths or server text', async t => {
+  const app = fakeServer();
+  const client = new CodexClient({ launch: () => app });
+  t.after(() => client.close());
+  const sent = once(app, 'thread/resume');
+  const read = client.request('thread/resume', {});
+  const [{ id }] = await sent;
+  app.send({ id, error: { code: -32600, message: 'no rollout found for thread id secret' } });
+  await assert.rejects(read, e => e.stage === 'thread/resume' && e.reason === '未找到原会话'
+    && !e.stack.includes('secret') && !JSON.stringify(e).includes('secret'));
+});

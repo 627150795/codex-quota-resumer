@@ -464,3 +464,111 @@ test('a missing acknowledgement never transfers, even if the same turn appears o
   assert.equal(r.state.jobs.length, 1);
   assert.equal(r.sends.length, 1);
 });
+
+test('pre-send retry survives restart, backs off, logs the stage and never records the raw error', async () => {
+  const r = rig(), events = [];
+  await r.tick();
+  r.service.record = e => events.push(e);
+  r.beforeSend = () => { throw Object.assign(new Error('private text'), { stage: 'thread/resume', code: 'ETIMEDOUT' }); };
+  await r.tick();
+  assert.equal(r.job.dueAt, r.time + 10);
+  assert.equal(r.service.nextRetry, r.job.dueAt);
+  assert.match(r.job.failure, /thread\/resume.*ETIMEDOUT/);
+  assert.equal(events.at(-1).attempt, 1);
+  assert.doesNotMatch(JSON.stringify(events), /private text/);
+  r.restart();
+  await r.tick(9);
+  assert.equal(r.job.attempt, 1);
+  await r.tick(1);
+  assert.equal(r.job.dueAt, r.time + 20);
+  r.beforeSend = null;
+  await r.tick(20);
+  assert.equal(r.job.failure, undefined);
+  assert.equal(r.sends.length, 1);
+});
+
+test('manual takeover between retries supersedes the source instead of sending', async () => {
+  const r = rig();
+  await r.tick();
+  r.beforeSend = () => { throw new Error('offline'); };
+  await r.tick();
+  r.latest.a = turn('manual','inProgress',null,null);
+  await r.tick(10);
+  assert.equal(r.job.status, 'superseded');
+  assert.equal(r.sends.length, 0);
+});
+
+test('only a missing indexed rollout retries by matching local path, never a denied account', async () => {
+  for (const reason of ['未找到原会话','当前账号无权恢复会话']) {
+    const r = rig();
+    r.threads[0].path = '/local/rollout-2026-a.jsonl';
+    const original = r.request;
+    r.request = async (method, params) => {
+      if (method === 'thread/resume' && !params.path) {
+        throw Object.assign(new Error(), { stage: method, reason, code: -32600 });
+      }
+      if (method === 'thread/resume') assert.equal(params.path,r.threads[0].path);
+      return original(method,params);
+    };
+    await r.tick(); await r.tick();
+    assert.equal(r.sends.length, reason === '未找到原会话' ? 1 : 0);
+  }
+});
+
+function desktopWriter(r, pending = []) {
+  const request = r.request;
+  r.added = [];
+  r.request = async (method, params) => {
+    if (method === 'thread/resume') {
+      throw Object.assign(new Error(), { code: -32600, stage: method, reason: '原会话已有写入进程' });
+    }
+    if (method === 'thread/queue/list') return { data: pending };
+    if (method === 'thread/queue/add') {
+      assert.equal(r.saved.jobs[0].status, 'submitting');
+      r.added.push(params);
+      if (r.timeout) throw Object.assign(new Error(), { stage: method, code: 'ETIMEDOUT' });
+      return { queuedSubmission: { ...params, id: 'queued-one' } };
+    }
+    return request(method, params);
+  };
+}
+
+test('active writer hands off exactly once and confirms the matching client id after restart', async () => {
+  const r = rig();
+  desktopWriter(r);
+  await r.tick(); await r.tick();
+  assert.equal(r.job.status,'queued');
+  assert.equal(r.added[0].input[0].text, continuation);
+  r.restart();
+  await r.tick();
+  const next = turn('desktop','interrupted',null,null);
+  next.items[0].clientId = r.added[0].clientUserMessageId;
+  r.latest.a = next;
+  await r.tick();
+  assert.equal(r.job.status,'running');
+  r.latest.a = turn('desktop','completed',null);
+  await r.tick();
+  assert.equal(r.job.status,'completed');
+  assert.equal(r.added.length,1);
+  assert.equal(r.sends.length,0);
+});
+
+test('manual handoff on account switch, lost queue ack and existing desktop messages never double send', async () => {
+  for (const mode of ['timeout','already','user']) {
+    const r = rig(false);
+    desktopWriter(r, mode === 'timeout' ? [] : [{clientUserMessageId: mode === 'user' ? 'user' : 'resumer-v2-failed'}]);
+    r.quota = limits(false);
+    await r.tick();
+    pick(r,'reserve'); pick(r,'followOn');
+    r.account = 'B';
+    r.timeout = true;
+    r.quota = limits(true);
+    await r.tick();
+    assert.equal(r.job.status,mode === 'already' ? 'queued' : 'review');
+    r.restart();
+    await r.tick(200);
+    assert.equal(r.added.length,mode === 'timeout' ? 1 : 0);
+    if (r.added.length) assert.equal(r.added[0].input[0].text,'继续');
+    assert.equal(r.sends.length,0);
+  }
+});

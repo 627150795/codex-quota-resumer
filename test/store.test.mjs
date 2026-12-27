@@ -26,3 +26,15 @@ test('single writer, durable recovery, control messages and snapshot isolated fr
   assert.deepEqual(after.state, db.state);
   after.close();
 });
+
+test('retry log records local time, stage and due date, excluding titles, prompts and account identifiers', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'resumer-log-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = openStore(dir);
+  store.record({ at: 1800000000, threadId: 'abc', status: 'waiting', detail: 'thread/resume ETIMEDOUT',
+    title: 'secret', owner: 'secret', input: 'secret', dueAt: 1800000010, attempt: 2 });
+  store.close();
+  const log = readFileSync(join(dir, 'retry.log'), 'utf8');
+  assert.match(log, /abc.*第2次.*thread\/resume ETIMEDOUT.*下次检查/);
+  assert.doesNotMatch(log, /secret/);
+});

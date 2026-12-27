@@ -20,14 +20,14 @@ $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPa
 $snapshot = Join-Path $DataDir 'dashboard.json'
 $commands = Join-Path $DataDir 'commands'
 $panel = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'assets\panel.xaml')))
-$ui = @{ Follow=$panel.FindName('Follow') }
+$ui = @{ Follow=$panel.FindName('Follow'); RetryLog=$panel.FindName('RetryLog') }
 foreach ($control in 'Status','Badge','Refresh','Banner','Alert','Primary','Secondary','Auto','Manual','Hint','Jobs','Empty','Scan','ToggleAuto','ModeTitle','ModeHelp','Pending','QueueTitle','Search','Placeholder','Conversations','Recent','QueuedScroll') {
     $ui[$control] = $panel.FindName($control)
 }
 
 $tabName = if ($PreviewAuto) { 'Auto' } else { 'Manual' }
 $labels = @{
-    waiting='等待中'; submitting='提交中'; running='续跑中'; review='待核对'
+    waiting='等待中'; submitting='提交中'; queued='已交接'; running='续跑中'; review='待核对'
     quota='额度中断'; inProgress='执行中'; interrupted='已中断'; failed='执行失败'; completed='已完成'
 }
 $blue = '#155ABB','#E8F1FF'
@@ -65,11 +65,12 @@ function Get-Usage($Bucket, $Fallback) {
 function Get-Row($Item, $Queued) {
     $colors = switch ($Item.status) {
         { $_ -in 'review','quota','failed' } { $amber }
-        { $_ -in 'waiting','submitting' } { $blue }
+        { $_ -in 'waiting','submitting','queued' } { $blue }
         { $_ -in 'inProgress','running' } { $green }
         default { $gray }
     }
     $label = $labels[$Item.status]
+    if ($Item.failure) { $label = '待重试'; $colors = $amber }
     $detail = if ($Queued) {
         $when = if ($Item.dueAt) { Format-Moment $Item.dueAt }
         (@($when,$Item.detail) | Where-Object { $_ }) -join '   ·   '
@@ -108,6 +109,13 @@ function Set-View {
     $colors = $green
     if ($fault) { $warnings += $fault }
     if ($data.notice) { $warnings += $data.notice }
+    if ($data.logError) { $warnings += $data.logError }
+    $failed = @($data.jobs | Where-Object { $_.failure -or $_.status -eq 'review' })
+    if ($failed.Count) {
+        $job = $failed[0]
+        $warnings += "$($failed.Count) 项续跑异常 · $($job.detail)"
+        if ($job.failure -and $job.dueAt) { $warnings += "第 $($job.attempt) 次失败，$(Format-Moment $job.dueAt) 复查" }
+    }
     if ($stale) { $state = '服务离线'; $colors = $amber }
     elseif (-not $data.online) { $state = '连接中'; $colors = $amber }
     else { $state = '已连接' }
@@ -228,8 +236,17 @@ function Show-Panel {
     [void]$window.Activate()
 }
 
-function Send-Notice($Message) {
-    $tray.ShowBalloonTip(6000,$window.Title,$Message,[Windows.Forms.ToolTipIcon]::Info)
+function Send-Notice($Message, $Icon = 'Info') {
+    if (-not $SelfTest) { $tray.ShowBalloonTip(6000,$window.Title,$Message,[Windows.Forms.ToolTipIcon]$Icon) }
+}
+
+function Open-RetryLog {
+    $path = Join-Path $DataDir 'retry.log'
+    if ([IO.File]::Exists($path)) {
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\notepad.exe') -ArgumentList ('"{0}"' -f $path) -WindowStyle Normal
+    } else {
+        [void][Windows.MessageBox]::Show($window,'暂无续跑记录。首次排队或出现错误后将自动生成日志。',$window.Title)
+    }
 }
 
 function Sync-Dashboard {
@@ -247,6 +264,13 @@ function Sync-Dashboard {
             if ($Bundled) { $node = Join-Path $PSScriptRoot 'runtime\node.exe' }
             elseif (-not [IO.File]::Exists($node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
             $entry = Join-Path $PSScriptRoot 'codex-quota-resumer.mjs'
+            if (-not $env:CODEX_RESUMER_CLI) {
+                $package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($package.InstallLocation) {
+                    $cli = Join-Path $package.InstallLocation 'app\resources\codex.exe'
+                    if ([IO.File]::Exists($cli)) { $env:CODEX_RESUMER_CLI = $cli }
+                }
+            }
             $argsList = '"{0}" --data-dir "{1}"' -f $entry,$DataDir.TrimEnd('\')
             $script:worker = Start-Process -FilePath $node -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
             $process = $worker
@@ -263,11 +287,20 @@ function Sync-Dashboard {
     if ($data -and -not $stale) {
         $next = @{}
         foreach ($job in $data.jobs) {
-            $next[$job.id] = $job.status
-            if ($previous -and $previous[$job.id] -ne $job.status -and $job.status -in 'completed','review','running') {
+            $next[$job.id] = if ($job.failure) { $job.failure } else { $job.status }
+            if ($previous -and $previous[$job.id] -eq $next[$job.id]) { continue }
+            if ($job.failure) {
+                Send-Notice "续跑失败 · $($job.failure)。$(Format-Moment $job.dueAt) 复查，点击查看日志入口。" 'Warning'
+            } elseif ($job.status -eq 'review') {
+                Send-Notice "续跑待核对 · $($job.detail)" 'Warning'
+            } elseif ($previous -and $job.status -in 'completed','running') {
                 Send-Notice "任务$($labels[$job.status])。点击查看续跑面板。"
             }
         }
+        if (-not $data.online -and $data.notice -and -not $script:offlineNotified -and -not $data.quitting) {
+            Send-Notice $data.notice 'Warning'
+            $script:offlineNotified = $true
+        } elseif ($data.online) { $script:offlineNotified = $false }
         $script:previous = $next
     }
     Set-View
@@ -288,7 +321,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手'
+    $window.Title = 'Codex 续跑助手 2.0.1'
     $window.Content = $panel
     $window.Width = 816
     $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)
@@ -310,6 +343,7 @@ try {
     $tray.Add_BalloonTipClicked({ Show-Panel })
     $menu = [Windows.Forms.ContextMenuStrip]::new()
     $menu.Items.Add('打开续跑面板').Add_Click({ Show-Panel })
+    $ui.RetryLog.Add_Click({ Open-RetryLog })
     $menu.Items.Add('退出自动续跑').Add_Click({
         if ($data.jobs.status -contains 'running' -or $data.jobs.status -contains 'submitting') {
             $choice = [Windows.MessageBox]::Show('仍有任务正在续跑。退出面板后，后台将等待当前续跑结束再退出。继续吗？',$window.Title,'YesNo','Warning')
@@ -395,7 +429,7 @@ try {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
     if ($SelfTest -and $worker -and $worker.HasExited) {
-        foreach ($file in 'dashboard.json','queue.sqlite','queue.sqlite-journal') { [IO.File]::Delete((Join-Path $DataDir $file)) }
+        foreach ($file in 'dashboard.json','queue.sqlite','queue.sqlite-journal','retry.log') { [IO.File]::Delete((Join-Path $DataDir $file)) }
         [IO.Directory]::Delete($commands)
         [IO.Directory]::Delete($DataDir)
     }

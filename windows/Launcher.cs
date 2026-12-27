@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex 续跑助手")]
 [assembly: AssemblyProduct("Codex Quota Resumer")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
 
 internal static class Launcher
 {
@@ -51,7 +51,7 @@ internal static class Launcher
                 WorkingDirectory = app,
                 Arguments = "-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File \""
                     + Path.Combine(app, "watch-codex.ps1") + "\" -Bundled"
-                    + (check ? " -SelfTest -Hidden" : ""),
+                    + (check ? " -SelfTest -Hidden" : args.Length == 1 && args[0] == "--hidden" ? " -Hidden" : ""),
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true

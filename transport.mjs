@@ -41,9 +41,15 @@ export class CodexClient {
 
   async request(method, params, timeoutMs = 45000) {
     if (this.#closed) throw failure('ECLOSED', '客户端已关闭');
-    const session = this.#session ?? this.#connect(timeoutMs);
-    await session.ready;
-    return session.call(method, params, timeoutMs);
+    let stage = 'initialize';
+    try {
+      const session = this.#session ?? this.#connect(timeoutMs);
+      await session.ready;
+      stage = method;
+      return await session.call(method, params, timeoutMs);
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { code: error.code, stage, reason: error.reason });
+    }
   }
 
   reconnect() {
@@ -127,7 +133,18 @@ export class CodexClient {
       if (msg.error) {
         // RPC error messages, error data and stderr may contain prompts or secrets.
         const code = Number.isInteger(msg.error.code) ? msg.error.code : 'EPROTO';
-        item.reject(failure(code, `${item.method} 请求失败 (${code})`));
+        const err = failure(code, `${item.method} 请求失败 (${code})`);
+        const reason = [
+          [/already has an active writer/i, '原会话已有写入进程'],
+          [/no rollout found|thread not found|not found for thread/i, '未找到原会话'],
+          [/different account|another account|account mismatch|not authorized|forbidden/i, '当前账号无权恢复会话'],
+          [/already running|already active|busy|locked/i, '会话仍被占用'],
+          [/permission denied|access is denied/i, '访问被拒绝'],
+          [/invalid params|invalid request/i, '接口参数不兼容'],
+          [/timed out|timeout/i, '请求超时'],
+        ].find(([pattern]) => pattern.test(msg.error.message));
+        if (reason) err.reason = reason[1];
+        item.reject(err);
       } else {
         item.resolve(msg.result);
       }
@@ -135,7 +152,7 @@ export class CodexClient {
 
     const session = this.#session = { stop, call };
     session.ready = call('initialize', {
-      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.0.0' },
+      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.0.1' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, timeoutMs).then(() => send({ method: 'initialized' })).catch(error => {
       stop(error);

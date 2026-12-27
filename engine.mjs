@@ -1,12 +1,12 @@
 import { statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 
 export const now = () => Math.floor(Date.now() / 1000);
 export const continuation = '请继续完成上次因额度限制而中断的任务。先核对已有修改和执行结果，从未完成处继续，避免重复操作。遵守原任务范围和审批要求，完成后验证结果。';
 
 const waiting = job => job.status === 'waiting';
-const tracking = job => ['running', 'submitting'].includes(job.status) || (job.status === 'review' && job.sentAt && !job.final);
+const tracking = job => ['running', 'submitting', 'queued'].includes(job.status) || (job.status === 'review' && job.sentAt && !job.final);
 const isQuota = turn => ['failed', 'interrupted'].includes(turn?.status)
   && ['usageLimitExceeded', 'rateLimitExceeded'].includes(turn.error?.codexErrorInfo);
 const busy = thread => thread.status?.type === 'active' || thread.canAcceptDirectInput === false;
@@ -21,6 +21,13 @@ const matchesSource = (job, turn) => turn?.id === job.sourceId
   && (job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
 const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
 const DAY = 86400;
+
+export function describeFailure(error) {
+  const code = Number.isInteger(error.code) || /^E[A-Z_]{2,24}$/.test(error.code) ? error.code : 'UNKNOWN';
+  const reason = error.reason || ({ ETIMEDOUT: '超时', EPIPE: '连接断开', ENOENT: '找不到 Codex CLI',
+    EPROTO: '响应异常', EACCES: '访问被拒绝' })[code] || '请求失败';
+  return `${error.stage || '服务检查'} ${reason} (${code})`;
+}
 
 function nextReset(quota, time) {
   if (quota?.reset > time) return quota.reset;
@@ -54,8 +61,8 @@ const listParams = {
 };
 
 export class Resumer {
-  constructor({ state, save, reader, worker, clock = now }) {
-    Object.assign(this, { state, save, reader, worker, clock });
+  constructor({ state, save, reader, worker, clock = now, record = () => {} }) {
+    Object.assign(this, { state, save, reader, worker, clock, record });
     this.cache = new Map();
     this.threads = new Map();
     state.autoSince ??= {};
@@ -79,8 +86,44 @@ export class Resumer {
   }
 
   change(job, status, detail, extra = {}) {
+    const changed = status !== job.status || detail !== job.detail || (extra.dueAt ?? null) !== job.dueAt;
+    if (status !== 'waiting') delete job.failure;
     Object.assign(job, { status, detail, updatedAt: this.clock(), dueAt: null }, extra);
     this.save();
+    if (changed) this.record({ ...job, at: job.updatedAt });
+  }
+
+  retry(job, error) {
+    const attempt = (job.attempt || 0) + 1;
+    const dueAt = this.clock() + Math.min(300, 10 * 2 ** Math.min(5, attempt - 1));
+    const failure = describeFailure(error);
+    this.change(job, 'waiting', '续跑失败 · ' + failure, { failure, attempt, notBefore: dueAt, dueAt });
+    this.nextQuota = Math.min(this.nextQuota, dueAt);
+  }
+
+  async resume(worker, job) {
+    const threadId = job.threadId;
+    const params = { threadId, excludeTurns: true };
+    try {
+      return await worker.request('thread/resume', params, 90000);
+    } catch (error) {
+      if (error.code === -32600 && error.reason === '原会话已有写入进程') {
+        this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '切换原生队列', detail: describeFailure(error) });
+        return { nativeQueue: true };
+      }
+      // Indexed IDs can lag local rollouts. Never retry permission errors by path.
+      const path = this.threads.get(threadId)?.path;
+      if (error.reason !== '未找到原会话' || !path || !isAbsolute(path) || path.startsWith('\\\\')
+          || !basename(path).endsWith('-' + threadId + '.jsonl') || !waiting(job)
+          || job.owner !== this.owner || this.quitting) throw error;
+      this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '重新定位',
+        detail: describeFailure(error) + '，使用 Codex 返回的本地路径复查' });
+      return worker.request('thread/resume', { ...params, path }, 90000);
+    }
+  }
+
+  get nextRetry() {
+    return Math.min(...this.jobs.filter(j => waiting(j) && j.failure && j.notBefore > this.clock()).map(j => j.notBefore));
   }
 
   get jobs() { return this.state.jobs.filter(j => j.owner === this.owner); }
@@ -124,7 +167,11 @@ export class Resumer {
 
   command(action, target) {
     if (action === 'quit') { this.quitting = true; return; }
-    if (action === 'refresh') { this.nextQuota = this.reconnectAt = 0; return; }
+    if (action === 'refresh') {
+      this.nextQuota = this.reconnectAt = 0;
+      for (const j of this.jobs.filter(j => waiting(j) && j.failure)) j.notBefore = this.clock();
+      return;
+    }
     if (!this.owner || target?.owner !== this.owner) return;
     if (action === 'reserve') return this.reserve(target);
     if (action === 'followOn') {
@@ -211,7 +258,7 @@ export class Resumer {
           return;
         }
         if (turn.id === job.sourceId) {
-          if (this.clock() - job.sentAt > 120 && job.status === 'running') {
+          if (this.clock() - job.sentAt > 120 && ['running','queued'].includes(job.status)) {
             this.change(job, 'review', '尚未读到已提交的轮次，将继续核对，不重复发送');
           }
           return;
@@ -243,7 +290,7 @@ export class Resumer {
   result(job, turn) {
     if (job.final || !tracking(job)) return;
     job.resultId = turn.id;
-    if (turn.status === 'inProgress') {
+    if (unresolved(turn)) {
       if (job.status !== 'running') this.change(job, 'running', '正在原会话中继续');
       return;
     }
@@ -370,6 +417,9 @@ export class Resumer {
         });
       } catch (error) {
         if (error.code !== -32603 && error.code !== -32600) throw error;
+        for (const job of this.jobs.filter(j => j.threadId === thread.id && waiting(j) && j.notBefore <= this.clock())) {
+          this.retry(job, error);
+        }
         skipped++;
       }
     }
@@ -381,8 +431,8 @@ export class Resumer {
           this.change(j, 'superseded', '会话已归档');
         }
       } else {
-        for (const j of this.jobs.filter(j => j.origin && waiting(j) && j.threadId === id)) {
-          this.change(j, 'waiting', '当前账号无法读取原会话，请切回原账号');
+        for (const j of this.jobs.filter(j => waiting(j) && j.threadId === id && j.notBefore <= this.clock())) {
+          this.retry(j, { stage: 'thread/list', code: 'ENOSESSION', reason: '未找到原会话，请核对登录账号' });
         }
       }
     }
@@ -409,13 +459,22 @@ export class Resumer {
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
     const worker = this.worker();
+    let nativeQueue = false;
     try {
       if (await this.account(worker) !== job.owner) {
         this.reconnectAt = this.nextQuota = 0;
         return;
       }
-      const { thread } = await worker.request('thread/resume', { threadId, excludeTurns: true });
-      if (thread?.id !== threadId || busy(thread) || !ready()) return;
+      this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '准备恢复', attempt: (job.attempt || 0) + 1 });
+      const resumed = await this.resume(worker, job);
+      const { thread } = resumed;
+      nativeQueue = !!resumed.nativeQueue;
+      if (!nativeQueue && thread?.id !== threadId) throw Object.assign(new Error(), { stage: 'thread/resume', code: 'EPROTO' });
+      if (!ready()) return;
+      if (!nativeQueue && busy(thread)) {
+        this.change(job, 'waiting', '原会话仍在运行，等待空闲', { failure: null });
+        return;
+      }
       // Re-check independently of the worker's in-memory copy, as Desktop may
       // have started another turn while we were waiting or resuming.
       if (!await this.readQuota() || await this.account() !== job.owner) return;
@@ -425,30 +484,54 @@ export class Resumer {
       }
       const { data } = await this.reader.request('thread/list', { ...listParams, currentAccountOnly: !job.origin, includedThreadIds: [threadId] });
       const current = data.find(t => t.id === threadId);
-      if (!current || !interactive(current) || busy(current)) return;
+      if (!current) throw Object.assign(new Error(), { stage: 'thread/list', code: 'ENOSESSION', reason: '无法核对原会话' });
+      if (!interactive(current) || busy(current)) return;
       const last = await this.latest(threadId);
       if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
       if (await this.account(worker) !== job.owner || !ready()) return;
       const clientId = 'resumer-v2-' + job.sourceId;
+      if (nativeQueue) {
+        const pending = await worker.request('thread/queue/list', { threadId, limit: 100 });
+        if (!ready()) return;
+        if (pending.data.some(item => item.clientUserMessageId === clientId)) {
+          this.change(job, 'queued', 'Codex 已有这条指令，等待原进程接收', { sentAt: this.clock(), clientId });
+          return;
+        }
+        if (pending.data.length || pending.nextCursor) {
+          this.change(job, 'review', '原会话已有排队消息，未追加续跑指令', { final: true });
+          return;
+        }
+        const fresh = await this.latest(threadId);
+        if (!matchesSource(job, fresh) || unresolved(fresh) || !hasUser(fresh)
+            || await this.account() !== job.owner || !ready()) return;
+      }
       // Persist intent BEFORE writing to the pipe. A missing ack is ambiguous.
       this.change(job, 'submitting', '正在发送续跑指令', { sentAt: this.clock(), clientId });
       let response;
       try {
-        response = await worker.request('turn/start', {
+        response = await worker.request(nativeQueue ? 'thread/queue/add' : 'turn/start', {
           threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: job.manual ? '继续' : continuation }],
         });
-      } catch {
-        if (job.status === 'submitting') this.change(job, 'review', '未确认是否送达，将核对原会话，不重复发送');
+      } catch (error) {
+        if (job.status === 'submitting') this.change(job, 'review', describeFailure(error) + '，未确认送达，不重复发送');
         return;
       }
       if (job.status !== 'submitting') return;
+      if (nativeQueue) {
+        if (response?.queuedSubmission?.id && response.queuedSubmission.clientUserMessageId === clientId) {
+          this.change(job, 'queued', '已交给 Codex，等待原进程开始续跑');
+        } else {
+          this.change(job, 'review', '未确认原生队列回执，不重复发送');
+        }
+        return;
+      }
       if (!response?.turn?.id) {
         this.change(job, 'review', '未返回轮次编号，等待核对');
         return;
       }
       this.result(job, response.turn);
     } finally {
-      if (!tracking(job)) worker.close();
+      if (!tracking(job) || nativeQueue) worker.close();
       else this.workers.set(job.threadId, worker);
     }
   }
@@ -470,8 +553,8 @@ export class Resumer {
       try {
         await this.submit(job);
       } catch (error) {
-        if (!waiting(job) || !this.quota) throw error;
-        this.change(job, 'waiting', '暂时无法恢复会话，稍后重试', { notBefore: this.clock() + 120 });
+        if (!waiting(job) || error.code?.toString().startsWith('ERR_SQLITE')) throw error;
+        if (job.owner === this.owner) this.retry(job, error);
       }
       if (!waiting(job) || !this.quota?.allowed) break;
     }

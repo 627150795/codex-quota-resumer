@@ -171,7 +171,8 @@
       </Grid>
     </Border>
     <DockPanel Grid.Row="6" Margin="1,13,1,0">
-      <TextBlock x:Name="Scan" Style="{StaticResource Muted}"/>
+      <TextBlock x:Name="Scan" VerticalAlignment="Center" Style="{StaticResource Muted}"/>
+      <Button x:Name="RetryLog" Content="重试日志" Height="26" Padding="10,2" Margin="12,0,0,0" ToolTip="查看本机续跑记录、错误和下次检查时间"/>
       <TextBlock Text="关闭窗口后驻留系统托盘" Style="{StaticResource Muted}" HorizontalAlignment="Right"/>
     </DockPanel>
   </Grid>
