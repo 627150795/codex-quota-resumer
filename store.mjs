@@ -28,7 +28,7 @@ export function openStore(dir) {
       renameSync(path + '.tmp', path);
     },
     drain(handle) {
-      for (const name of readdirSync(commands)) {
+      for (const name of readdirSync(commands).sort()) {
         if (!/^[\w-]+\.json$/i.test(name)) continue;
         const path = join(commands, name);
         let msg;

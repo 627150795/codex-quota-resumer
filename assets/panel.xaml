@@ -54,6 +54,29 @@
         <TextBlock Text="{Binding Reset}" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Reset}"/>
       </StackPanel>
     </DataTemplate>
+    <DataTemplate x:Key="Conversation">
+      <Border Background="{Binding Tint}" BorderBrush="#EAF0F7" BorderThickness="0,1,0,0" Padding="17,10,12,10">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <CheckBox IsChecked="{Binding Selected,Mode=OneWay}" Tag="pick" Cursor="Hand"
+                    VerticalContentAlignment="Center" HorizontalContentAlignment="Stretch" Padding="10,0,0,0"
+                    ToolTip="{Binding Title}" IsEnabled="{Binding CanPick}">
+            <StackPanel Margin="0,0,8,0">
+              <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Foreground="#162C48"/>
+              <TextBlock Text="{Binding Detail}" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
+            </StackPanel>
+          </CheckBox>
+          <StackPanel Grid.Column="1" Orientation="Horizontal">
+            <Button Content="预约一次" Tag="reserve" Visibility="{Binding CanReserve}" Style="{StaticResource Link}"
+                    ToolTip="下一次额度从耗尽变为可用时，向此会话发送一次「继续」"/>
+            <Button Content="打开会话" Tag="open" Style="{StaticResource Link}"/>
+          </StackPanel>
+        </Grid>
+      </Border>
+    </DataTemplate>
     <DataTemplate x:Key="Job">
       <Border BorderBrush="#EAF0F7" BorderThickness="0,1,0,0" Padding="18,14,12,14">
         <Grid>
@@ -81,6 +104,7 @@
   </Grid.Resources>
   <Grid Margin="24,20,24,14">
     <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
@@ -124,13 +148,36 @@
       </Grid>
     </Border>
     <DockPanel Grid.Row="3" Margin="0,0,0,10">
+      <Button x:Name="Threads" Margin="0,0,5,0" FontWeight="SemiBold"/>
       <Button x:Name="Queue" Margin="0,0,5,0" FontWeight="SemiBold"/>
       <Button x:Name="History" FontWeight="SemiBold"/>
       <TextBlock x:Name="Hint" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource Muted}"/>
     </DockPanel>
-    <Border Grid.Row="4" CornerRadius="12" Background="White" BorderBrush="#DCE5F1" BorderThickness="1">
+    <StackPanel Grid.Row="4" x:Name="PickBar" Margin="2,2,2,10">
+      <DockPanel>
+        <RadioButton x:Name="Only" Content="仅续跑勾选的会话" GroupName="Scope" VerticalAlignment="Center" VerticalContentAlignment="Center" Cursor="Hand" FontWeight="SemiBold"/>
+        <RadioButton x:Name="All" Content="全部会话" GroupName="Scope" Margin="16,0,0,0" VerticalAlignment="Center" VerticalContentAlignment="Center" Cursor="Hand"/>
+        <CheckBox x:Name="Picked" Content="只看已选" DockPanel.Dock="Right" Margin="12,0,0,0" VerticalAlignment="Center" VerticalContentAlignment="Center" Cursor="Hand"/>
+        <Border CornerRadius="7" Margin="16,0,0,0" BorderThickness="1" BorderBrush="#D4DFEF" Background="White" Height="32" Padding="10,0">
+          <Grid>
+            <TextBlock x:Name="Placeholder" Text="搜索会话或项目" Foreground="#72839B" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            <TextBox x:Name="Search" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center"/>
+          </Grid>
+        </Border>
+      </DockPanel>
+      <TextBlock x:Name="PickTip" Style="{StaticResource Muted}" Margin="0,9,0,0" TextWrapping="Wrap"/>
+    </StackPanel>
+    <Border Grid.Row="5" CornerRadius="12" Background="White" BorderBrush="#DCE5F1" BorderThickness="1">
       <Grid>
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,3,1,4">
+        <ListBox x:Name="Conversations" BorderThickness="0" Background="Transparent" HorizontalContentAlignment="Stretch"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="0,3,1,4" ItemTemplate="{StaticResource Conversation}">
+          <ListBox.ItemContainerStyle>
+            <Style TargetType="ListBoxItem">
+              <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><ContentPresenter/></ControlTemplate></Setter.Value></Setter>
+            </Style>
+          </ListBox.ItemContainerStyle>
+        </ListBox>
+        <ScrollViewer x:Name="JobPane" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,3,1,4">
           <ItemsControl x:Name="Jobs" ItemTemplate="{StaticResource Job}" Margin="0,-1,0,0"/>
         </ScrollViewer>
         <StackPanel x:Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center">
@@ -140,7 +187,7 @@
         </StackPanel>
       </Grid>
     </Border>
-    <DockPanel Grid.Row="5" Margin="1,13,1,0">
+    <DockPanel Grid.Row="6" Margin="1,13,1,0">
       <TextBlock x:Name="Scan" Style="{StaticResource Muted}"/>
       <TextBlock Text="关闭窗口后驻留系统托盘" Style="{StaticResource Muted}" HorizontalAlignment="Right"/>
     </DockPanel>

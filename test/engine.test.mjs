@@ -15,7 +15,7 @@ function limits(allowed, primary = 10, secondary = 30) {
   } };
 }
 
-function rig() {
+function rig(all = true) {
   const r = {
     time: 1000, threads: [thread('a')], latest: { a: turn('failed') }, quota: limits(true),
     calls: [], sends: [], state: { jobs: [], since: 990, paused: false }, account: 'test',
@@ -52,7 +52,11 @@ function rig() {
       r.service = new Resumer({ reader: r, worker: () => r, clock: () => r.time, state: r.state,
         save: () => { r.saved = structuredClone(r.state); } });
     },
-    async tick(n = 20) { r.time += n; await r.service.tick(); },
+    async tick(n = 20) {
+      r.time += n;
+      if (all) r.state.scopes[await r.service.account()] ??= { all: true, ids: [] };
+      await r.service.tick();
+    },
     get job() { return r.state.jobs[0]; },
   };
   r.restart();
@@ -232,4 +236,115 @@ test('approval, account change or cancellation mid-flight never authorizes work'
   await r.tick();
   assert.equal(r.job.status, 'review');
   assert.equal(r.sends.length, 1);
+});
+
+function pick(r, action, threadId = 'a') {
+  r.service.command(action, {owner:r.service.owner, threadId, turnId:r.latest[threadId]?.id});
+}
+
+test('all pages are visible, only picked threads can submit, selection persists per account', async () => {
+  const r = rig(false);
+  r.threads.push(thread('b'),thread('c'));
+  r.latest.b = turn('other-failure');
+  r.latest.c = turn('task','completed',null);
+  await r.tick();
+  assert.equal(r.service.threadRows().length,3);
+  assert.equal(r.service.jobs.length,0);
+  pick(r,'select','b');
+  pick(r,'select','c');
+  await r.tick();
+  r.restart();
+  await r.tick();
+  assert.deepEqual(r.sends.map(p => p.threadId),['b']);
+  assert.deepEqual(r.service.threadRows().map(t=>t.selected),[false,true,true]);
+  const prev = r.service.owner;
+  r.account = 'different';
+  await r.tick();
+  r.service.command('all',{owner:prev});
+  assert.ok(!r.service.threadRows().some(t=>t.selected));
+});
+
+test('historical failure becomes eligible only after explicit selection, deselection blocks preflight', async () => {
+  const r = rig(false);
+  r.latest.a.completedAt = 900;
+  await r.tick();
+  assert.equal(r.job.status,'review');
+  pick(r,'select');
+  assert.equal(r.job.status,'waiting');
+  r.beforeSend = () => pick(r,'deselect');
+  await r.tick();await r.tick();
+  assert.equal(r.sends.length,0);
+  assert.equal(r.service.enabled('a'),false);
+});
+
+test('returning to selected-only mode blocks pending global jobs', async () => {
+  const r = rig(false);
+  await r.tick();
+  pick(r,'all');
+  await r.tick();
+  assert.equal(r.job.status,'waiting');
+  pick(r,'only');
+  await r.tick();
+  assert.equal(r.sends.length,0);
+  pick(r,'select');
+  await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('one-time appointment waits for a confirmed outage and recovery, and sends just once', async () => {
+  const r = rig(false);
+  r.latest.a = turn('finished','completed',null);
+  await r.tick();
+  pick(r,'select');
+  await r.tick();
+  assert.equal(r.service.threadRows()[0].canReserve,true);
+  pick(r,'reserve');pick(r,'reserve');
+  await r.tick(400);
+  assert.equal(r.sends.length,0);
+  assert.equal(r.state.jobs.length,1);
+  r.quota=limits(false);
+  await r.tick(100);
+  r.restart();
+  r.quota=limits(true);
+  await r.tick();
+  assert.equal(r.sends[0].input[0].text,'继续');
+  r.latest.a=turn('run1','completed',null);
+  await r.tick();await r.tick();
+  assert.equal(r.job.status,'completed');
+  assert.equal(r.sends.length,1);
+});
+
+test('reservation is invalidated by new input, stopped turns and stale requests cannot be booked', async () => {
+  const r=rig(false);
+  r.latest.a=turn('old','completed',null);
+  r.quota=limits(false);
+  await r.tick();
+  pick(r,'select');
+  await r.tick();
+  r.service.command('reserve',{owner:r.service.owner,threadId:'a',turnId:'other'});
+  assert.equal(r.state.jobs.length,0);
+  pick(r,'reserve');
+  r.latest.a=turn('manual','interrupted',null);
+  r.quota=limits(true);
+  await r.tick(100);
+  pick(r,'reserve');
+  assert.equal(r.job.status,'superseded');
+  assert.equal(r.state.jobs.length,1);
+  assert.equal(r.sends.length,0);
+});
+
+test('unchecking a booked thread revokes the reservation, even after choosing all later', async () => {
+  const r = rig(false);
+  r.latest.a = turn('idle','completed',null);
+  r.quota = limits(false);
+  await r.tick();
+  pick(r,'select');
+  await r.tick();
+  pick(r,'reserve');
+  pick(r,'deselect');
+  assert.equal(r.job.status,'cancelled');
+  pick(r,'all');
+  r.quota = limits(true);
+  await r.tick();
+  assert.equal(r.sends.length,0);
 });

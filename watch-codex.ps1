@@ -11,11 +11,11 @@ $snapshot = Join-Path $DataDir 'dashboard.json'
 $commands = Join-Path $DataDir 'commands'
 $panel = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'assets\panel.xaml')))
 $ui = @{}
-foreach ($control in 'Status','Badge','Pause','Refresh','Banner','Alert','Primary','Secondary','Queue','History','Hint','Jobs','Empty','EmptyTitle','EmptyTip','Scan','Logo') {
+foreach ($control in 'Status','Badge','Pause','Refresh','Banner','Alert','Primary','Secondary','Queue','History','Hint','Jobs','Empty','EmptyTitle','EmptyTip','Scan','Threads','PickBar','Only','All','Picked','Search','Placeholder','PickTip','Conversations','JobPane') {
     $ui[$control] = $panel.FindName($control)
 }
 
-$history = $false
+$tabName = 'Threads'
 $terminal = 'completed','superseded','cancelled'
 $labels = @{
     waiting='等待中'; checking='检查中'; submitting='提交中'; running='续跑中'
@@ -64,14 +64,57 @@ function Get-Row($Job) {
     if ($Job.status -in $terminal) { $detail += Format-Moment $Job.updatedAt }
     if ($Job.status -eq 'waiting' -and $Job.dueAt) { $detail += "$(Format-Moment $Job.dueAt) 再检查" }
     if ($Job.detail) { $detail += $Job.detail -replace '\s+',' ' }
+    $held = $Job.enabled -eq $false -and ($Job.status -eq 'waiting' -or $Job.canQueue)
+    if ($held) { $detail = @('未勾选，不会发送。可在「选择会话」中勾选。') }
     [pscustomobject]@{
         Id=$Job.id; ThreadId=$Job.threadId; Title=($Job.title -replace '\s+',' '); Label=$labels[$Job.status]
         Color=$colors[0]; Tint=$colors[1]; Detail=($detail -join '  ·  ')
         CanRefresh=$(if ($Job.status -eq 'waiting') { 'Visible' } else { 'Collapsed' })
-        CanQueue=$(if ($Job.status -eq 'review' -and $Job.canQueue -eq $true) { 'Visible' } else { 'Collapsed' })
+        CanQueue=$(if (-not $held -and $Job.status -eq 'review' -and $Job.canQueue -eq $true) { 'Visible' } else { 'Collapsed' })
         CanDismiss=$(if ($Job.status -in 'waiting','review') { 'Visible' } else { 'Collapsed' })
         Dismiss=$(if ($Job.status -eq 'review') { '忽略' } else { '取消' })
     }
+}
+
+function Set-Conversations {
+    $term = $ui.Search.Text.Trim()
+    $ui.Placeholder.Visibility = if ($term) { 'Collapsed' } else { 'Visible' }
+    $ui.All.IsChecked = [bool]$data.all
+    $ui.Only.IsChecked = -not $data.all
+    $ui.All.IsEnabled = $ui.Only.IsEnabled = -not $stale -and [bool]$data.owner
+    $count = @($data.threads | Where-Object selected).Count
+    $ui.PickTip.Text = if ($data.all) { '所有会话因额度中断时都会自动排队。切回「仅续跑勾选的会话」可单独选择。' }
+        elseif ($count) { "已选 $count 个。额度中断后自动续跑。普通会话可点「预约一次」，下次额度恢复后发送「继续」。" }
+        else { '勾选需要续跑的会话，选择自动保存。未勾选的会话不会发送任何消息。' }
+    $key = "$term|$($ui.Picked.IsChecked)|$($data.all)|$stale|" + (ConvertTo-Json -InputObject $data.threads -Compress -Depth 4)
+    if ($key -ne $script:lastThreads) {
+        $rows = foreach ($t in $data.threads) {
+            if ($ui.Picked.IsChecked -and -not $t.selected) { continue }
+            if ($term -and "$($t.title) $($t.project) $($t.threadId)".IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            $label = switch ($t.status) {
+                'quota' { '额度中断' }
+                'inProgress' { '执行中' }
+                'interrupted' { '已中断' }
+                'failed' { '执行失败' }
+                'completed' { '最近一轮已完成' }
+                default { if ($t.status -and $labels[$t.status]) { $labels[$t.status] } else { '暂无状态' } }
+            }
+            if ($t.reserved) { $label = '已预约一次' }
+            if (-not $t.selected -and $t.status -in 'review','waiting' -and -not $t.reserved) { $label = '额度中断' }
+            [pscustomobject]@{
+                ThreadId=$t.threadId; TurnId=$t.turnId; Title=($t.title -replace '\s+',' ')
+                Selected=[bool]$t.selected; CanPick=(-not $data.all -and -not $stale)
+                Detail=(@($t.project,$label,(Format-Moment $t.updatedAt)) | Where-Object { $_ }) -join '   ·   '
+                Tint=$(if ($t.selected -and -not $data.all) { '#EFF6FF' } else { '#FFFFFF' })
+                CanReserve=$(if ($t.canReserve) { 'Visible' } else { 'Collapsed' })
+            }
+        }
+        $ui.Conversations.ItemsSource = @($rows | Where-Object { $_ })
+        $script:lastThreads = $key
+    }
+    $ui.Empty.Visibility = if ($ui.Conversations.Items.Count) { 'Collapsed' } else { 'Visible' }
+    $ui.EmptyTitle.Text = if ($data.lastScanAt) { '没有匹配的会话' } else { '正在读取会话' }
+    $ui.EmptyTip.Text = if ($ui.Picked.IsChecked) { '取消「只看已选」可浏览全部会话' } else { '可按会话名称或项目名称查找' }
 }
 
 function Set-View {
@@ -105,14 +148,20 @@ function Set-View {
 
     $done = @($data.jobs | Where-Object { $_.status -in $terminal })
     $active = @($data.jobs | Where-Object { $_ -and $_.status -notin $terminal })
+    $ui.Threads.Content = "选择会话  $([int]$data.threadCount)"
     $ui.Queue.Content = "续跑队列  $($active.Count)"
     $ui.History.Content = "历史记录  $($done.Count)"
-    foreach ($tab in 'Queue','History') {
-        $selected = ($tab -eq 'History') -eq $history
+    foreach ($tab in 'Threads','Queue','History') {
+        $selected = $tab -eq $tabName
         $ui[$tab].Background = if ($selected) { '#DFEBFF' } else { 'Transparent' }
         $ui[$tab].BorderBrush = 'Transparent'
         $ui[$tab].Foreground = if ($selected) { $blue[0] } else { $gray[0] }
     }
+    $picking = $tabName -eq 'Threads'
+    $ui.Conversations.Visibility = $ui.PickBar.Visibility = if ($picking) { 'Visible' } else { 'Collapsed' }
+    $ui.JobPane.Visibility = if ($picking) { 'Collapsed' } else { 'Visible' }
+    if ($picking) { Set-Conversations; return }
+    $history = $tabName -eq 'History'
     $items = if ($history) { $done } else { $active }
     $key = "$history|" + (ConvertTo-Json -InputObject $items -Compress -Depth 4)
     if ($key -ne $script:lastList) {
@@ -129,7 +178,14 @@ function Set-View {
 if ($PreviewPath) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $data = @{
-        online=$true; lastScanAt=$now; threadCount=36
+        online=$true; lastScanAt=$now; threadCount=5; owner='demo'
+        threads=@(
+            @{ title='修复行情数据接口'; project='TradingAgents'; status='waiting'; selected=$true; updatedAt=$now }
+            @{ title='完善看板筛选与导出'; project='Dashboard'; status='completed'; selected=$true; canReserve=$true; updatedAt=$now-900 }
+            @{ title='整理发布说明'; project='Codex'; status='review'; updatedAt=$now-1800 }
+            @{ title='核对数据同步日志'; project='Sync'; status='completed'; updatedAt=$now-3600 }
+            @{ title='移动端布局调整'; project='Website'; status='inProgress'; updatedAt=$now-4500 }
+        )
         quota=@{
             allowed=$false; checkedAt=$now
             primary=@{ usedPercent=100; windowDurationMins=300; resetsAt=$now+3600 }
@@ -143,7 +199,7 @@ if ($PreviewPath) {
         )
     }
     Set-View
-    $size = [Windows.Size]::new(736,528)
+    $size = [Windows.Size]::new(800,690)
     $panel.Measure($size)
     $panel.Arrange([Windows.Rect]::new($size))
     $panel.UpdateLayout()
@@ -170,7 +226,7 @@ function Write-Command($Action, $Id) {
     try {
         $command = @{ action=$Action }
         if ($Id) { $command.id = $Id }
-        $path = Join-Path $commands ([guid]::NewGuid().ToString())
+        $path = Join-Path $commands ("$([datetime]::UtcNow.Ticks)-$([guid]::NewGuid())")
         [IO.File]::WriteAllText("$path.tmp",($command | ConvertTo-Json -Compress))
         [IO.File]::Move("$path.tmp","$path.json")
         return $true
@@ -247,10 +303,10 @@ try {
     $window = [Windows.Window]::new()
     $window.Title = 'Codex 自动续跑'
     $window.Content = $panel
-    $window.Width = 752
-    $window.Height = [Math]::Min(576,[Windows.SystemParameters]::WorkArea.Height)
-    $window.MinWidth = 660
-    $window.MinHeight = 456
+    $window.Width = 816
+    $window.Height = [Math]::Min(738,[Windows.SystemParameters]::WorkArea.Height)
+    $window.MinWidth = 700
+    $window.MinHeight = 552
     $window.WindowStartupLocation = 'CenterScreen'
     $window.Add_Closing({ param($sender,$eventArgs)
         $eventArgs.Cancel = $true
@@ -279,14 +335,24 @@ try {
     })
     $tray.ContextMenuStrip = $menu
     $tray.Visible = $true
-    $ui.Queue.Add_Click({ $script:history = $false; Set-View })
-    $ui.History.Add_Click({ $script:history = $true; Set-View })
+    foreach ($name in 'Threads','Queue','History') {
+        $ui[$name].Add_Click({ param($sender,$ev) $script:tabName = $sender.Name; Set-View })
+    }
+    $ui.Search.Add_TextChanged({ Set-Conversations })
+    $ui.Picked.Add_Click({ Set-Conversations })
+    $ui.Only.Add_Click({ [void](Write-Command 'only' @{owner=$data.owner}) })
+    $ui.All.Add_Click({
+        if ($data.all) { return }
+        $answer = [Windows.MessageBox]::Show($window,'切换后，所有会话因额度中断时都可以自动续跑。确认切换？',$window.Title,'YesNo','Question')
+        if ($answer -eq 'Yes') { [void](Write-Command 'all' @{owner=$data.owner}) }
+        else { Set-View }
+    })
     $ui.Pause.Add_Click({
         $action = if ($data.paused) { 'resume' } else { 'pause' }
         if (Write-Command $action) { $ui.Pause.IsEnabled = $false }
     })
     $ui.Refresh.Add_Click({ if (Write-Command 'refresh') { $ui.Refresh.IsEnabled = $false } })
-    $ui.Jobs.AddHandler([Windows.Controls.Button]::ClickEvent, [Windows.RoutedEventHandler]{
+    $rowClick = [Windows.RoutedEventHandler]{
         param($sender,$evt)
         $button = $evt.OriginalSource
         $row = $button.DataContext
@@ -300,6 +366,17 @@ try {
             return
         }
         if ($stale) { Send-Notice '后台服务尚未连接，请稍后重试。'; return }
+        if ($button.Tag -in 'pick','reserve') {
+            $target = @{ owner=$data.owner; threadId=$row.ThreadId; turnId=$row.TurnId }
+            $action = if ($button.Tag -eq 'reserve') { 'reserve' } elseif ($button.IsChecked) { 'select' } else { 'deselect' }
+            if ($action -eq 'reserve') {
+                $answer = [Windows.MessageBox]::Show($window,"下次额度从耗尽恢复为可用时，向「$($row.Title)」发送一次「继续」。如果有新一轮对话，预约自动取消。确认预约？",$window.Title,'YesNo','Question')
+                if ($answer -ne 'Yes') { return }
+            }
+            if (Write-Command $action $target) { $button.IsEnabled = $false }
+            $script:lastThreads = $null
+            return
+        }
         if ($button.Tag -eq 'queue') {
             $choice = [Windows.MessageBox]::Show("确认在额度可用时自动继续「$($row.Title)」？",$window.Title,'YesNo','Question')
             if ($choice -ne 'Yes') { return }
@@ -308,7 +385,9 @@ try {
             $button.IsEnabled = $false
             $script:lastList = $null
         }
-    })
+    }
+    $ui.Jobs.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $rowClick)
+    $ui.Conversations.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $rowClick)
     $timer = [Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromSeconds(2)
     $timer.Add_Tick({

@@ -31,11 +31,12 @@ if (values.check) {
   let failures = 0;
   let online = false;
   function publish() {
-    const jobs = service.jobs.map(({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue }) =>
-      ({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue }));
+    const jobs = service.jobs.map(({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue, manual }) =>
+      ({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue, manual, enabled: service.enabled(threadId) }));
     try {
       store.publish({ pid: process.pid, updatedAt: now(), online, paused: store.state.paused,
         threadCount: service.threadCount, lastScanAt: service.lastScanAt,
+        owner: service.owner, all: !!service.scope?.all, threads: service.threadRows(),
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
         quota: service.quota, jobs: jobs.reverse() });
     } catch (error) {
