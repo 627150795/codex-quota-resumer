@@ -14,8 +14,19 @@ const interactive = t => !t.parentThreadId && !t.attachedToThreadId && !t.epheme
   && !t.source?.subAgent && t.source !== 'exec';
 const hasUser = turn => turn.items?.some(i => i.type === 'userMessage');
 const titleOf = t => (t.name?.trim() || '会话 ' + t.id.slice(-8)).slice(0, 90);
+// An unloaded Desktop turn can appear interrupted until it writes its final event.
+const unresolved = turn => turn.status === 'inProgress'
+  || (turn.status === 'interrupted' && !turn.completedAt && !isQuota(turn));
 const matchesSource = (job, turn) => turn?.id === job.sourceId
-  && (job.manual ? turn.status === 'completed' : isQuota(turn));
+  && (job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
+const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
+const DAY = 86400;
+
+function nextReset(quota, time) {
+  if (quota?.reset > time) return quota.reset;
+  return [quota?.primary, quota?.secondary].find(w => w?.resetsAt > time)?.resetsAt ?? null;
+}
+
 const signature = t => {
   // Desktop's updatedAt may refer to the start of a long turn.
   let mtime = 0;
@@ -47,9 +58,19 @@ export class Resumer {
     Object.assign(this, { state, save, reader, worker, clock });
     this.cache = new Map();
     this.threads = new Map();
-    state.scopes ??= {};
+    state.autoSince ??= {};
+    // V2 listed unsent historical suggestions as queue items. They carry no consent.
+    if (state.scopes || state.since) {
+      state.jobs = state.jobs.filter(j => !(j.canQueue && !j.sentAt && !j.misses && !j.manual));
+      for (const job of state.jobs.filter(waiting)) {
+        if (!job.manual || state.paused) this.change(job, 'cancelled', '旧版待办未启用，请按需重新预约');
+      }
+      delete state.scopes;
+      delete state.since;
+      delete state.paused;
+      this.save();
+    }
     this.workers = new Map();
-    this.threadCount = 0;
     this.nextQuota = 0;
     this.quitting = false;
     for (const job of state.jobs) {
@@ -63,77 +84,62 @@ export class Resumer {
   }
 
   get jobs() { return this.state.jobs.filter(j => j.owner === this.owner); }
-  get scope() { return this.state.scopes[this.owner]; }
-  enabled(id) { return this.scope?.all || !!this.scope?.ids.includes(id); }
+  get automatic() { return !!this.state.autoSince[this.owner]; }
 
   threadRows() {
-    const jobs = this.jobs;
-    return Array.from(this.threads.values(), t => {
+    const rows = [];
+    for (const t of this.threads.values()) {
       const last = this.cache.get(t.id);
-      const selected = this.enabled(t.id);
-      const job = jobs.find(j => j.threadId === t.id && (waiting(j) || tracking(j) || j.canQueue));
-      return {
+      if (!last?.id || !last.user || !last.activity || last.activity < this.clock() - DAY) continue;
+      const job = this.jobs.find(j => j.threadId === t.id && activeJob(j));
+      rows.push({
         threadId: t.id, title: titleOf(t), project: t.cwd ? basename(t.cwd) : '',
-        updatedAt: t.updatedAt, selected, turnId: last?.id,
-        canReserve: selected && !job && !busy(t) && last?.completed === true,
-        status: job?.status || (busy(t) ? 'running' : last?.status),
-        reserved: !!job?.manual && waiting(job),
-      };
+        updatedAt: last.activity, turnId: last.id, status: last.status,
+        canReserve: !job && ['completed', 'quota', 'inProgress'].includes(last.status),
+        pending: job ? (job.manual ? '已预约' : '全自动处理中') : null,
+      });
+    }
+    return rows.sort((a,b) => b.updatedAt - a.updatedAt);
+  }
+
+  reserve({threadId, turnId}) {
+    const row = this.threadRows().find(t => t.threadId === threadId);
+    if (!row?.canReserve || row.turnId !== turnId) return;
+    const id = threadId + '/once/' + turnId;
+    let job = this.jobs.find(j => j.id === id);
+    if (job && (job.status !== 'cancelled' || job.sentAt)) return;
+    if (!job) {
+      job = { id, threadId, owner: this.owner, title: row.title, sourceId: turnId, manual: true };
+      this.state.jobs.push(job);
+    }
+    const time = this.clock();
+    const resetAt = nextReset(this.quota, time);
+    this.change(job, 'waiting', '下次额度刷新后发送「继续」', {
+      resetAt, dueAt: resetAt, notBefore: time,
+      window: this.quota?.primary?.resetsAt === resetAt ? 'primary' : 'secondary',
+      sawLimit: this.quota?.allowed === false && time - this.quota.checkedAt < 65,
     });
-  }
-
-  configure(action, target) {
-    if (!this.scope || target?.owner !== this.owner) return;
-    const { threadId, turnId } = target;
-    const t = this.threads.get(threadId);
-    if (action === 'all' || action === 'only') {
-      this.scope.all = action === 'all';
-      for (const entry of this.cache.values()) entry.until = 0;
-    } else if (t && (action === 'select' || action === 'deselect')) {
-      this.scope.all = false;
-      this.scope.ids = this.scope.ids.filter(id => id !== threadId);
-      if (action === 'select') {
-        this.scope.ids.push(threadId);
-        const cached = this.cache.get(threadId);
-        if (cached) cached.until = 0;
-        const old = this.jobs.find(j => j.threadId === threadId && j.canQueue && !j.misses && j.sourceId === turnId);
-        if (old) this.change(old, 'waiting', '已选中，等待核对额度', { canQueue: false });
-      }
-    } else if (action === 'reserve' && t && turnId) {
-      const row = this.threadRows().find(r => r.threadId === threadId);
-      if (!row.canReserve || row.turnId !== turnId) return;
-      const id = threadId + '/once/' + turnId;
-      let job = this.jobs.find(j => j.id === id);
-      if (job && (job.status !== 'cancelled' || job.sentAt)) return;
-      if (!job) {
-        job = { id, threadId, owner: this.owner, title: titleOf(t), sourceId: turnId, manual: true };
-        this.state.jobs.push(job);
-      }
-      const blocked = this.quota?.allowed === false && this.clock() - this.quota.checkedAt < 65;
-      this.change(job, 'waiting', blocked ? '已预约，额度恢复后发送「继续」' : '已预约，等待下次额度耗尽并恢复',
-        { sawLimit: blocked, notBefore: this.clock() });
-    }
-    for (const job of this.jobs) {
-      if (job.manual && waiting(job) && !this.enabled(job.threadId)) {
-        this.change(job, 'cancelled', '已移出所选范围，取消本次预约');
-      }
-    }
     this.nextQuota = 0;
-    this.save();
   }
 
-  command(action, id) {
-    if (['select', 'deselect', 'only', 'all', 'reserve'].includes(action)) return this.configure(action, id);
-    const job = this.jobs.find(j => j.id === id);
-    if (action === 'pause' || action === 'resume') this.state.paused = action === 'pause';
-    if (action === 'quit') this.quitting = true;
-    if (action === 'cancel' && job && ['waiting', 'review'].includes(job.status)) {
-      this.change(job, 'cancelled', '已取消自动续跑', { canQueue: false });
+  command(action, target) {
+    if (action === 'quit') { this.quitting = true; return; }
+    if (action === 'refresh') { this.nextQuota = 0; return; }
+    if (!this.owner || target?.owner !== this.owner) return;
+    if (action === 'reserve') return this.reserve(target);
+    if (action === 'autoOn' && !this.automatic) {
+      this.state.autoSince[this.owner] = this.clock();
+    } else if (action === 'autoOff') {
+      delete this.state.autoSince[this.owner];
+      for (const job of this.jobs.filter(j => !j.manual && waiting(j))) {
+        this.change(job, 'cancelled', '已关闭全自动');
+      }
+    } else if (action === 'cancel') {
+      const job = this.jobs.find(j => j.id === target.id);
+      if (job && ['waiting', 'review'].includes(job.status)) {
+        this.change(job, 'cancelled', '已取消续跑');
+      }
     }
-    if (action === 'queue' && job?.status === 'review' && job.canQueue && this.enabled(job.threadId)) {
-      this.change(job, 'waiting', '已加入队列，等待核对', { canQueue: false });
-    }
-    if (['queue', 'refresh', 'resume'].includes(action)) this.nextQuota = 0;
     this.save();
   }
 
@@ -154,12 +160,21 @@ export class Resumer {
     this.quota = null;
     const data = await this.reader.request('account/rateLimits/read', { excludeResetCreditDetails: true }, 20000);
     this.quota = quotaSnapshot(data, this.clock());
+    const time = this.clock();
     const delay = this.jobs.some(waiting) ? 60 : 300;
-    this.nextQuota = Math.min(this.clock() + delay, (this.quota.reset || Infinity) + 3);
+    this.nextQuota = Math.min(time + delay, (this.quota.reset || Infinity) + 3);
     for (const job of this.jobs.filter(waiting)) {
+      if (job.manual && !job.resetAt) {
+        job.resetAt = nextReset(this.quota, time);
+        if (job.resetAt) this.change(job, 'waiting', job.detail, {
+          dueAt: job.resetAt, window: this.quota.primary?.resetsAt === job.resetAt ? 'primary' : 'secondary',
+        });
+      }
+      if (job.manual && job.resetAt > time) this.nextQuota = Math.min(this.nextQuota, job.resetAt + 1);
       if (this.quota.allowed !== true) {
-        this.change(job, 'waiting', this.quota.allowed === false ? '额度未恢复，将定期复查' : '额度状态未知，暂不发送', {
-          dueAt: this.quota.reset, sawLimit: job.sawLimit || this.quota.allowed === false,
+        const dueAt = this.quota.reset || (job.manual && job.resetAt > time ? job.resetAt : null);
+        this.change(job, 'waiting', this.quota.allowed === false ? '等待额度恢复' : '额度未知，稍后复查', {
+          dueAt, sawLimit: job.sawLimit || this.quota.allowed === false,
         });
       }
     }
@@ -167,7 +182,7 @@ export class Resumer {
   }
 
   // Each failed source turn owns exactly one entry, including after cancellation.
-  observe(thread, turn, stamp) {
+  observe(thread, turn) {
     if (!turn?.id) return;
     const active = this.jobs.filter(j => j.threadId === thread.id);
     for (const job of active) {
@@ -185,10 +200,10 @@ export class Resumer {
         }
         this.change(job, 'superseded', '会话已有后续操作，停止接管');
       }
-      if (waiting(job) || job.canQueue) {
+      if (waiting(job)) {
         if (job.previousId === turn.id) return; // Worker event arrived before the history write.
         if (!matchesSource(job, turn)) {
-          this.change(job, 'superseded', '原会话已更新，无需续跑', { canQueue: false });
+          this.change(job, 'superseded', '原会话已更新，无需续跑');
         }
       }
     }
@@ -196,18 +211,14 @@ export class Resumer {
     if (active.some(j => j.sourceId === turn.id || j.previousId === turn.id || j.resultId === turn.id
         || turn.items.some(i => j.clientId && i.clientId === j.clientId))) return;
 
-    const detectedAt = turn.completedAt || stamp.mtime || turn.startedAt || thread.updatedAt;
-    const historical = !turn.completedAt || turn.completedAt < this.state.since;
-    if (!historical && !this.enabled(thread.id)) return;
-    if (historical && detectedAt < this.state.since - 7 * 86400 && !this.scope.ids.includes(thread.id)) return;
+    if (!this.automatic || !turn.completedAt || turn.completedAt <= this.state.autoSince[this.owner]
+        || turn.completedAt < this.clock() - DAY) return;
     const job = {
       id: thread.id + '/' + turn.id, threadId: thread.id, sourceId: turn.id,
-      owner: this.owner, title: titleOf(thread),
-      notBefore: this.clock() + 15, canQueue: historical,
+      owner: this.owner, title: titleOf(thread), manual: false, notBefore: this.clock() + 15,
     };
     this.state.jobs.push(job);
-    this.change(job, historical ? 'review' : 'waiting',
-      historical ? '启用前或时间不明的额度中断，可手动加入队列' : '已识别额度中断，等待复查');
+    this.change(job, 'waiting', '额度中断，等待复查');
     this.nextQuota = 0;
   }
 
@@ -218,7 +229,7 @@ export class Resumer {
       if (job.status !== 'running') this.change(job, 'running', '正在原会话中继续');
       return;
     }
-    if (isQuota(turn)) {
+    if (isQuota(turn) && !job.manual && this.automatic) {
       // Only a confirmed new quota failure may create another automatic attempt.
       const misses = job.sawLimit ? 0 : (job.misses || 0) + 1;
       const hold = misses >= 3;
@@ -226,7 +237,7 @@ export class Resumer {
       this.change(job, hold ? 'review' : 'waiting',
         hold ? '额度读数与执行结果持续冲突，请人工确认' : '续跑再次遇到额度限制，将稍后复查',
         { previousId: job.sourceId, sourceId: turn.id, resultId: null, sentAt: null, clientId: null, sawLimit: false, manual: false,
-          misses, notBefore: wait, dueAt: wait, canQueue: hold });
+          misses, notBefore: wait, dueAt: hold ? null : wait });
       this.nextQuota = 0;
     } else if (turn.status === 'completed') {
       this.change(job, 'completed', '续跑轮次已完成', { final: true });
@@ -248,7 +259,6 @@ export class Resumer {
     const owner = await this.account();
     if (owner !== this.owner) {
       this.owner = owner;
-      this.state.scopes[owner] ??= { all: false, ids: [] };
       this.threads.clear();
       this.cache.clear();
       this.quota = null;
@@ -264,9 +274,8 @@ export class Resumer {
       if (cursor && seen.has(cursor)) throw new Error('会话列表分页异常，下次重试');
       seen.add(cursor);
     } while (cursor);
-    this.threadCount = listed.size;
     this.threads = listed;
-    const pending = new Set(this.jobs.filter(j => waiting(j) || tracking(j) || j.canQueue).map(j => j.threadId));
+    const pending = new Set(this.jobs.filter(j => waiting(j) || tracking(j)).map(j => j.threadId));
     let skipped = 0;
     for (const thread of listed.values()) {
       const stamp = signature(thread);
@@ -283,12 +292,13 @@ export class Resumer {
           this.workers.delete(thread.id);
         }
         const turn = await this.latest(thread.id);
-        this.observe(thread, turn, stamp);
+        this.observe(thread, turn);
         const recent = Math.max(thread.updatedAt, stamp.mtime) > this.clock() - 3600;
         this.cache.set(thread.id, {
           key: stamp.key, until: this.clock() + (recent ? 90 : 3600),
-          id: turn?.id, completed: turn?.status === 'completed' && hasUser(turn),
-          status: isQuota(turn) ? 'quota' : turn?.status,
+          id: turn?.id, user: !!turn && hasUser(turn),
+          activity: turn?.completedAt || turn?.startedAt || thread.updatedAt,
+          status: isQuota(turn) ? 'quota' : busy(thread) || (turn && unresolved(turn)) ? 'inProgress' : turn?.status,
         });
       } catch (error) {
         if (error.code !== -32603 && error.code !== -32600) throw error;
@@ -299,8 +309,8 @@ export class Resumer {
       if (listed.has(id)) continue;
       const { data } = await this.reader.request('thread/list', { ...listParams, archived: true, includedThreadIds: [id] });
       if (data.some(t => t.id === id)) {
-        for (const j of this.jobs.filter(j => j.threadId === id && (waiting(j) || j.canQueue || tracking(j)))) {
-          this.change(j, 'superseded', '会话已归档', { canQueue: false });
+        for (const j of this.jobs.filter(j => j.threadId === id && (waiting(j) || tracking(j)))) {
+          this.change(j, 'superseded', '会话已归档');
         }
       }
     }
@@ -311,8 +321,9 @@ export class Resumer {
 
   async submit(job) {
     const threadId = job.threadId;
-    const ready = () => waiting(job) && !this.state.paused && !this.quitting
-      && this.enabled(threadId) && (!job.manual || job.sawLimit);
+    const ready = () => waiting(job) && !this.quitting && (job.manual
+      ? job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
+      : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
     const worker = this.worker();
     try {
@@ -322,11 +333,15 @@ export class Resumer {
       // Re-check independently of the worker's in-memory copy, as Desktop may
       // have started another turn while we were waiting or resuming.
       if (!await this.readQuota() || await this.account() !== job.owner) return;
+      if (job.manual && !job.sawLimit) {
+        const window = this.quota[job.window];
+        if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
+      }
       const { data } = await this.reader.request('thread/list', { ...listParams, includedThreadIds: [threadId] });
       const current = data.find(t => t.id === threadId);
       if (!current || !interactive(current) || busy(current)) return;
       const last = await this.latest(threadId);
-      if (!ready() || !matchesSource(job, last) || !hasUser(last)) return;
+      if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
       const clientId = 'resumer-v2-' + job.sourceId;
       // Persist intent BEFORE writing to the pipe. A missing ack is ambiguous.
       this.change(job, 'submitting', '正在发送续跑指令', { sentAt: this.clock(), clientId });
@@ -360,9 +375,9 @@ export class Resumer {
       }
     }
     if (this.clock() >= this.nextQuota) await this.readQuota();
-    if (this.state.paused || this.quitting || !this.quota?.allowed) return;
+    if (this.quitting || !this.quota?.allowed) return;
     if (this.jobs.some(j => j.status === 'running')) return;
-    const due = this.jobs.filter(j => waiting(j) && this.enabled(j.threadId) && j.notBefore <= this.clock() && listed.has(j.threadId)
+    const due = this.jobs.filter(j => waiting(j) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
       && !busy(listed.get(j.threadId))).sort((a, b) => a.notBefore - b.notBefore);
     for (const job of due) {
       try {

@@ -54,7 +54,7 @@ function rig(all = true) {
     },
     async tick(n = 20) {
       r.time += n;
-      if (all) r.state.scopes[await r.service.account()] ??= { all: true, ids: [] };
+      if (all) { r.state.autoSince[await r.service.account()] = 990; all = false; }
       await r.service.tick();
     },
     get job() { return r.state.jobs[0]; },
@@ -177,31 +177,17 @@ test('manual continuation during preflight and archival prevent replay', async (
 test('pause and cancellation persist; a later failure while offline is discovered on restart', async () => {
   const r = rig();
   await r.tick();
-  r.service.command('pause');
+  pick(r,'autoOff');
   r.restart();
   await r.tick(900);
-  r.service.command('cancel', r.job.id);
-  r.service.command('resume');
+  pick(r,'cancel');
+  pick(r,'autoOn');
   r.restart();
   await r.tick();
   assert.equal(r.sends.length, 0);
-  r.latest.a = turn('new-failure');
+  r.latest.a = turn('new-failure','failed','usageLimitExceeded',r.time+1);
   r.restart(); await r.tick(); await r.tick();
   assert.equal(r.state.jobs.length, 2);
-  assert.equal(r.sends.length, 1);
-});
-
-test('pre-install interruption requires explicit queue action, stale history is skipped', async () => {
-  const r = rig();
-  r.latest.a.completedAt = 989;
-  r.threads.push(thread('b'));
-  r.latest.b = turn('old', 'failed', 'usageLimitExceeded', -800000);
-  await r.tick(); await r.tick();
-  assert.equal(r.state.jobs.length, 1);
-  assert.equal(r.job.canQueue, true);
-  assert.equal(r.sends.length, 0);
-  r.service.command('queue', r.job.id);
-  await r.tick();
   assert.equal(r.sends.length, 1);
 });
 
@@ -220,12 +206,12 @@ test('another quota failure schedules a new attempt only after a fresh delay and
 });
 
 test('approval, account change or cancellation mid-flight never authorizes work', async () => {
-  for (const action of ['pause','cancel','account']) {
+  for (const action of ['autoOff','cancel','account']) {
     const r = rig();
     await r.tick();
     r.beforeSend = () => {
       if (action === 'account') r.account = 'other';
-      else r.service.command(action, r.job.id);
+      else pick(r,action);
     };
     await r.tick();
     assert.equal(r.sends.length, 0);
@@ -239,112 +225,150 @@ test('approval, account change or cancellation mid-flight never authorizes work'
 });
 
 function pick(r, action, threadId = 'a') {
-  r.service.command(action, {owner:r.service.owner, threadId, turnId:r.latest[threadId]?.id});
+  r.service.command(action, { owner: r.service.owner, threadId, turnId: r.latest[threadId]?.id, id: r.job?.id });
 }
 
-test('all pages are visible, only picked threads can submit, selection persists per account', async () => {
+test('only actual turns from rolling 24h are listed, not recently renamed old threads', async () => {
   const r = rig(false);
-  r.threads.push(thread('b'),thread('c'));
-  r.latest.b = turn('other-failure');
-  r.latest.c = turn('task','completed',null);
-  await r.tick();
-  assert.equal(r.service.threadRows().length,3);
+  r.time = 100000;
+  r.threads.push(thread('b'),thread('c'),thread('d'));
+  r.threads[0].updatedAt = r.time;
+  r.latest.a = turn('ancient','completed',null,r.time-86401);
+  r.latest.b = turn('edge','completed',null,r.time-86400);
+  r.latest.c = { ...turn('running','inProgress',null,null), startedAt:r.time-30 };
+  r.latest.d = { ...turn('system','completed',null,r.time), items:[] };
+  await r.tick(0);
+  assert.deepEqual(r.service.threadRows().map(t=>t.threadId),['c','b']);
+  await r.tick(1);
+  assert.deepEqual(r.service.threadRows().map(t=>t.threadId),['c']);
+  pick(r,'reserve','a');
   assert.equal(r.service.jobs.length,0);
-  pick(r,'select','b');
-  pick(r,'select','c');
-  await r.tick();
+});
+
+test('V2 historical suggestions are not bookings, and moving to automatic never replays old failures', async () => {
+  const r = rig(false);
+  r.saved = { jobs:[{status:'review',canQueue:true}], scopes:{}, paused:true };
   r.restart();
   await r.tick();
-  assert.deepEqual(r.sends.map(p => p.threadId),['b']);
-  assert.deepEqual(r.service.threadRows().map(t=>t.selected),[false,true,true]);
-  const prev = r.service.owner;
-  r.account = 'different';
+  assert.equal(r.state.jobs.length,0);
+  pick(r,'autoOn');
+  r.restart();
   await r.tick();
-  r.service.command('all',{owner:prev});
-  assert.ok(!r.service.threadRows().some(t=>t.selected));
-});
-
-test('historical failure becomes eligible only after explicit selection, deselection blocks preflight', async () => {
-  const r = rig(false);
-  r.latest.a.completedAt = 900;
-  await r.tick();
-  assert.equal(r.job.status,'review');
-  pick(r,'select');
-  assert.equal(r.job.status,'waiting');
-  r.beforeSend = () => pick(r,'deselect');
+  assert.equal(r.state.jobs.length,0);
+  assert.equal(r.service.automatic,true);
+  r.latest.a = turn('new','failed','usageLimitExceeded',r.time+1);
+  r.threads[0].updatedAt++;
   await r.tick();await r.tick();
-  assert.equal(r.sends.length,0);
-  assert.equal(r.service.enabled('a'),false);
-});
-
-test('returning to selected-only mode blocks pending global jobs', async () => {
-  const r = rig(false);
-  await r.tick();
-  pick(r,'all');
-  await r.tick();
-  assert.equal(r.job.status,'waiting');
-  pick(r,'only');
-  await r.tick();
-  assert.equal(r.sends.length,0);
-  pick(r,'select');
-  await r.tick();
   assert.equal(r.sends.length,1);
+  assert.equal(r.job.manual,false);
 });
 
-test('one-time appointment waits for a confirmed outage and recovery, and sends just once', async () => {
+test('booking on a completed task runs once after a fresh window, even without exhaustion', async () => {
   const r = rig(false);
   r.latest.a = turn('finished','completed',null);
   await r.tick();
-  pick(r,'select');
-  await r.tick();
   assert.equal(r.service.threadRows()[0].canReserve,true);
-  pick(r,'reserve');pick(r,'reserve');
-  await r.tick(400);
+  pick(r,'reserve'); pick(r,'reserve');
+  await r.tick(50);
   assert.equal(r.sends.length,0);
   assert.equal(r.state.jobs.length,1);
-  r.quota=limits(false);
-  await r.tick(100);
+  assert.equal(r.job.dueAt,1200);
   r.restart();
-  r.quota=limits(true);
-  await r.tick();
+  r.quota.rateLimits.primary.resetsAt = 19200;
+  await r.tick(131);
   assert.equal(r.sends[0].input[0].text,'继续');
+  assert.equal(r.service.automatic,false);
   r.latest.a=turn('run1','completed',null);
   await r.tick();await r.tick();
   assert.equal(r.job.status,'completed');
   assert.equal(r.sends.length,1);
 });
 
-test('reservation is invalidated by new input, stopped turns and stale requests cannot be booked', async () => {
+test('manual appointment survives auto switch, secondary exhaustion and unknown quota', async () => {
   const r=rig(false);
-  r.latest.a=turn('old','completed',null);
-  r.quota=limits(false);
+  r.quota=limits(false,100,100);
   await r.tick();
-  pick(r,'select');
+  pick(r,'reserve');
+  pick(r,'autoOn');pick(r,'autoOff');
   await r.tick();
-  r.service.command('reserve',{owner:r.service.owner,threadId:'a',turnId:'other'});
-  assert.equal(r.state.jobs.length,0);
-  pick(r,'reserve');
-  r.latest.a=turn('manual','interrupted',null);
-  r.quota=limits(true);
-  await r.tick(100);
-  pick(r,'reserve');
-  assert.equal(r.job.status,'superseded');
-  assert.equal(r.state.jobs.length,1);
+  assert.equal(r.job.dueAt,1600);
+  r.quota=limits(true,10,100);
+  await r.tick(200);
+  r.quota=limits(null);
+  await r.tick(420);
   assert.equal(r.sends.length,0);
+  r.quota=limits(true);
+  await r.tick(70);
+  assert.equal(r.sends.length,1);
+  assert.equal(r.job.manual,true);
 });
 
-test('unchecking a booked thread revokes the reservation, even after choosing all later', async () => {
-  const r = rig(false);
-  r.latest.a = turn('idle','completed',null);
-  r.quota = limits(false);
-  await r.tick();
-  pick(r,'select');
+test('a running turn does not get steered; a manual booking and automatic failure cannot double send', async () => {
+  const r=rig();
+  r.latest.a=turn('work','inProgress',null,null);
+  r.quota=limits(false);
   await r.tick();
   pick(r,'reserve');
-  pick(r,'deselect');
-  assert.equal(r.job.status,'cancelled');
-  pick(r,'all');
-  r.quota = limits(true);
   await r.tick();
+  r.quota=limits(true);
+  await r.tick(65);
   assert.equal(r.sends.length,0);
+  r.latest.a=turn('work','failed','usageLimitExceeded',r.time);
+  await r.tick();
+  assert.equal(r.state.jobs.length,1);
+  assert.equal(r.sends.length,1);
+  assert.equal(r.sends[0].input[0].text,'继续');
+});
+
+test('new turn, archive, explicit stop and cancelling during preflight prevent manual continuation', async () => {
+  for (const action of ['new','archived','stopped','cancel']) {
+    const r=rig(false);
+    r.latest.a=turn('work','completed',null);
+    r.quota=limits(false);
+    await r.tick();pick(r,'reserve');await r.tick();
+    if (action==='new') r.latest.a=turn('later','completed',null);
+    if (action==='archived') r.threads[0].archived=true;
+    if (action==='stopped') r.latest.a=turn('work','interrupted',null);
+    if (action==='cancel') r.beforeSend=()=>pick(r,'cancel');
+    r.quota=limits(true);
+    await r.tick(120);
+    assert.equal(r.sends.length,0);
+    assert.ok(['superseded','cancelled'].includes(r.job.status));
+  }
+});
+
+test('an outdated booking and an auto toggle from a different account are rejected', async () => {
+  const r=rig(false);
+  await r.tick();
+  const owner=r.service.owner;
+  r.service.command('reserve',{owner,threadId:'a',turnId:'wrong'});
+  assert.equal(r.state.jobs.length,0);
+  r.account='different';
+  await r.tick();
+  r.service.command('autoOn',{owner});
+  assert.equal(r.service.automatic,false);
+});
+
+test('manual booking refuses stale percentages after the scheduled time and retries on confirmed reset', async () => {
+  const r = rig(false);
+  await r.tick();
+  pick(r,'reserve');
+  await r.tick(200);
+  assert.equal(r.sends.length,0);
+  r.quota.rateLimits.primary.resetsAt = 19200;
+  await r.tick(65);
+  assert.equal(r.sends.length,1);
+});
+
+test('an unloaded Desktop turn without an end timestamp is held until it has a result', async () => {
+  const r = rig(false);
+  r.latest.a = turn('work','interrupted',null,null);
+  await r.tick();
+  pick(r,'reserve');
+  r.quota.rateLimits.primary.resetsAt = 19200;
+  await r.tick(200);
+  assert.equal(r.sends.length,0);
+  r.latest.a = turn('work','completed',null,r.time);
+  await r.tick();
+  assert.equal(r.sends.length,1);
 });

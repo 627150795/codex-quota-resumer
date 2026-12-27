@@ -11,11 +11,11 @@ const reader = new CodexClient();
 
 if (values.check) {
   // Diagnostic mode has neither a writable queue nor a client allowed to submit.
-  const test = new Resumer({ reader, state: { since: now(), jobs: [], paused: true }, save() {} });
+  const test = new Resumer({ reader, state: { jobs: [] }, save() {} });
   try {
     await test.tick();
-    console.log(JSON.stringify({ threads: test.threadCount, quotaKnown: test.quota.allowed !== null,
-      recentInterruptions: test.jobs.length, notice: test.notice }));
+    console.log(JSON.stringify({ threads: test.threadRows().length, quotaKnown: test.quota.allowed !== null,
+      recentInterruptions: test.threadRows().filter(t => t.status === 'quota').length, notice: test.notice }));
   } finally { reader.close(); }
 } else {
   const dir = resolve(values['data-dir'] || join(process.env.LOCALAPPDATA, 'CodexQuotaResumer', 'v2'));
@@ -31,12 +31,14 @@ if (values.check) {
   let failures = 0;
   let online = false;
   function publish() {
-    const jobs = service.jobs.map(({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue, manual }) =>
-      ({ id, threadId, title, status, detail, updatedAt, dueAt, canQueue, manual, enabled: service.enabled(threadId) }));
+    const threads = service.threadRows();
+    const jobs = service.jobs.filter(j => ['waiting', 'submitting', 'running', 'review'].includes(j.status))
+      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual }) =>
+        ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, paused: store.state.paused,
-        threadCount: service.threadCount, lastScanAt: service.lastScanAt,
-        owner: service.owner, all: !!service.scope?.all, threads: service.threadRows(),
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic,
+        threadCount: threads.length, lastScanAt: service.lastScanAt,
+        owner: service.owner, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
         quota: service.quota, jobs: jobs.reverse() });
     } catch (error) {

@@ -1,7 +1,6 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { now } from './engine.mjs';
 
 export function openStore(dir) {
   const commands = join(dir, 'commands');
@@ -15,7 +14,7 @@ export function openStore(dir) {
     throw error;
   }
   const row = db.prepare('SELECT value FROM queue WHERE id=1').get();
-  const state = row ? JSON.parse(row.value) : { jobs: [], paused: false, since: now() };
+  const state = row ? JSON.parse(row.value) : { jobs: [], autoSince: {} };
   const update = db.prepare('INSERT OR REPLACE INTO queue VALUES (1, ?)');
   const save = () => update.run(JSON.stringify(state));
   if (!row) save();
