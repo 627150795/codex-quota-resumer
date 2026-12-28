@@ -396,6 +396,43 @@ test('follow transfers an automatic job across restart and rechecks local histor
   assert.equal(r.sends.length, 1);
 });
 
+for (const previous of ['completed', 'superseded']) {
+  test('follow keeps the next quota failure after an earlier ' + previous + ' transfer and restart', async () => {
+    const r = rig();
+    r.quota = limits(false);
+    await r.tick();
+    pick(r,'followOn');
+    r.account = 'B';
+    r.onlyLocal = true;
+    r.quota = limits(true);
+    if (previous === 'superseded') r.latest.a = turn('manual','completed',null,r.time);
+    await r.tick();
+    if (previous === 'completed') {
+      r.latest.a = turn('run1','completed',null,r.time);
+      await r.tick();
+    }
+    assert.equal(r.job.status,previous);
+    const before = r.sends.length;
+    delete r.saved.linked; // Upgrade a 2.0.1 queue with no active job or watched turn.
+    r.restart();
+    await r.tick();
+    assert.equal(r.service.threadRows().length,1);
+    r.threads[0].updatedAt = r.time;
+    r.latest.a = turn('overnight','failed','usageLimitExceeded',r.time);
+    r.quota = limits(false);
+    await r.tick();
+    assert.equal(r.state.jobs[1].status,'waiting');
+    assert.equal(r.sends.length,before);
+    r.restart();
+    r.quota = limits(true);
+    await r.tick(8 * 3600);
+    await r.tick();
+    assert.equal(r.sends.length,before+1);
+    assert.equal(r.sends.at(-1).clientUserMessageId,'resumer-v2-overnight');
+    assert.equal(r.state.jobs[1].origin,r.job.origin);
+  });
+}
+
 test('a watched turn hits its limit between account scans', async () => {
   const r = rig();
   r.latest.a = turn('initial','inProgress',null,null);
@@ -571,4 +608,24 @@ test('manual handoff on account switch, lost queue ack and existing desktop mess
     if (r.added.length) assert.equal(r.added[0].input[0].text,'继续');
     assert.equal(r.sends.length,0);
   }
+});
+
+test('turning follow off clears transferred thread links and does not replay on re-enable', async () => {
+  const r = rig();
+  await r.tick();
+  pick(r,'followOn');
+  r.account = 'B';
+  r.onlyLocal = true;
+  r.latest.a = turn('manual','completed',null,r.time);
+  await r.tick();
+  assert.ok(r.state.linked.a);
+  pick(r,'followOff');
+  await r.tick();
+  assert.equal(r.service.threadRows().length,0);
+  pick(r,'followOn');
+  r.latest.a = turn('different','failed','usageLimitExceeded',r.time);
+  r.restart();
+  await r.tick(); await r.tick();
+  assert.equal(r.service.threadRows().length,0);
+  assert.equal(r.sends.length,0);
 });

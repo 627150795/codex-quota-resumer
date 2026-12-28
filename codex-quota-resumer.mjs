@@ -36,7 +36,7 @@ if (values.check) {
       .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt }) =>
         ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.1',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.2',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,

@@ -66,6 +66,13 @@ export class Resumer {
     this.cache = new Map();
     this.threads = new Map();
     state.autoSince ??= {};
+    // Recover the threads lost after a 2.0.1 handoff, including a manual takeover.
+    if (state.follow && !state.linked) {
+      state.linked = Object.fromEntries(state.jobs
+        .filter(j => j.origin && !j.manual && j.status !== 'cancelled' && j.owner === state.follow)
+        .map(j => [j.threadId, j.origin]));
+      this.save();
+    }
     // V2 listed unsent historical suggestions as queue items. They carry no consent.
     if (state.scopes || state.since) {
       state.jobs = state.jobs.filter(j => !(j.canQueue && !j.sentAt && !j.misses && !j.manual));
@@ -156,6 +163,7 @@ export class Resumer {
       this.state.jobs.push(job);
     }
     const time = this.clock();
+    if (this.state.follow && this.state.linked[threadId]) job.origin = this.state.linked[threadId];
     const resetAt = nextReset(this.quota, time);
     this.change(job, 'waiting', '下次额度刷新后发送「继续」', {
       resetAt, dueAt: resetAt, notBefore: time,
@@ -176,12 +184,14 @@ export class Resumer {
     if (action === 'reserve') return this.reserve(target);
     if (action === 'followOn') {
       this.state.follow = this.owner;
+      this.state.linked ??= {};
       if (this.automatic) {
         this.state.watched = Object.fromEntries(this.threadRows().filter(t => t.status === 'inProgress')
           .map(t => [t.threadId, { owner: this.owner, turnId: t.turnId }]));
       }
     } else if (action === 'followOff') {
       delete this.state.follow;
+      delete this.state.linked;
       delete this.state.watched;
       for (const j of this.jobs.filter(j => waiting(j) && j.origin)) {
         if (!j.manual && this.automatic) this.state.autoSince[j.origin] ??= this.clock();
@@ -282,6 +292,7 @@ export class Resumer {
       id: thread.id + '/' + turn.id, threadId: thread.id, sourceId: turn.id,
       owner: this.owner, title: titleOf(thread), manual: false, notBefore: this.clock() + 15,
     };
+    if (this.state.follow && this.state.linked[thread.id]) job.origin = this.state.linked[thread.id];
     this.state.jobs.push(job);
     this.change(job, 'waiting', '额度中断，等待复查');
     this.nextQuota = 0;
@@ -330,8 +341,12 @@ export class Resumer {
     if (owner !== this.owner) {
       const previous = this.state.follow;
       if (previous && previous !== owner) {
+        for (const [id, watched] of Object.entries(this.state.watched || {})) {
+          this.state.linked[id] ??= watched.owner;
+        }
         for (const j of this.state.jobs.filter(j => j.owner === previous && waiting(j) && !j.sentAt)) {
           j.origin ??= previous;
+          if (!j.manual) this.state.linked[j.threadId] ??= j.origin;
           j.owner = owner;
           j.dueAt = null;
           j.detail = '账号已切换，正在核对会话与额度';
@@ -364,7 +379,8 @@ export class Resumer {
     // Only look up specific opted-in queue entries outside the account's normal list.
     const watched = this.state.watched || {};
     const localOnly = new Set();
-    const extra = new Set([...Object.keys(watched), ...this.jobs.filter(j => j.origin && (waiting(j) || tracking(j))).map(j => j.threadId)]);
+    const linked = this.state.follow && this.automatic ? this.state.linked : {};
+    const extra = new Set([...Object.keys(linked), ...Object.keys(watched), ...this.jobs.filter(j => j.origin && (waiting(j) || tracking(j))).map(j => j.threadId)]);
     for (const threadId of extra) {
       if (!this.state.follow || listed.has(threadId)) continue;
       const { data } = await this.reader.request('thread/list', {
@@ -398,16 +414,12 @@ export class Resumer {
           }
         }
         const prior = watched[thread.id];
-        if (prior && prior.owner !== owner && prior.turnId !== turn?.id && !pending.has(thread.id)) {
+        if (!linked[thread.id] && prior && prior.owner !== owner && prior.turnId !== turn?.id && !pending.has(thread.id)) {
           listed.delete(thread.id);
           continue;
         }
-        this.observe(thread, turn, !localOnly.has(thread.id) ||
-          (!!this.state.follow && prior?.turnId === turn?.id));
-        if (prior && prior.owner !== owner && this.state.follow) {
-          const match = this.jobs.find(j => waiting(j) && j.threadId === thread.id && j.sourceId === prior.turnId);
-          if (match && !match.origin) { match.origin = prior.owner; this.save(); }
-        }
+        if (localOnly.has(thread.id) && !this.state.follow) continue;
+        this.observe(thread, turn, !localOnly.has(thread.id) || !!linked[thread.id] || prior?.turnId === turn?.id);
         const recent = Math.max(thread.updatedAt, stamp.mtime) > this.clock() - 3600;
         this.cache.set(thread.id, {
           key: stamp.key, until: this.clock() + (recent ? 90 : 3600),
@@ -440,7 +452,7 @@ export class Resumer {
       const next = {};
       for (const id of listed.keys()) {
         const row = this.cache.get(id);
-        if (localOnly.has(id) && watched[id]?.turnId !== row?.id) continue;
+        if (localOnly.has(id) && !linked[id] && watched[id]?.turnId !== row?.id) continue;
         if (row?.user && row.status === 'inProgress' && row.activity >= this.clock() - DAY) {
           next[id] = watched[id]?.turnId === row.id ? watched[id] : { owner, turnId: row.id };
         }

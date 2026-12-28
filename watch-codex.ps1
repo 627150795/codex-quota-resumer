@@ -321,7 +321,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.0.1'
+    $window.Title = 'Codex 续跑助手 2.0.2'
     $window.Content = $panel
     $window.Width = 816
     $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)
