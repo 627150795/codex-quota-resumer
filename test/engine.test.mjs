@@ -32,6 +32,7 @@ function rig(all = true) {
         return { data: data.slice(i, i + 1), nextCursor: i + 1 < data.length ? String(i + 1) : null };
       }
       if (method === 'thread/turns/list') return { data: [r.latest[p.threadId]] };
+      if (method === 'thread/queue/list') return { data: r.pending || [] };
       if (method === 'account/rateLimits/read') {
         if (r.quota instanceof Error) throw r.quota;
         return r.quota;
@@ -627,5 +628,254 @@ test('turning follow off clears transferred thread links and does not replay on 
   r.restart();
   await r.tick(); await r.tick();
   assert.equal(r.service.threadRows().length,0);
+  assert.equal(r.sends.length,0);
+});
+
+test('one unreachable or unfinished result never starves an unrelated due job', async () => {
+  for (const mode of ['gone','unfinished','active','disconnect']) {
+    const r = rig();
+    r.threads.push(thread('b')); r.latest.b = turn('second');
+    await r.tick(); await r.tick();
+    if (mode === 'gone') r.threads.shift();
+    if (mode === 'active') r.live = 'active';
+    if (mode === 'disconnect') {
+      const request = r.request;
+      r.request = async (m,p) => {
+        if (m === 'thread/read') throw Object.assign(new Error(),{code:'EPIPE'});
+        return request(m,p);
+      };
+    }
+    if (mode === 'unfinished') { r.restart(); r.latest.a = turn('run1','interrupted',null,null); }
+    await r.tick(600);
+    assert.deepEqual(r.sends.map(s => s.threadId),['a','b'],mode);
+    if (mode === 'gone' || mode === 'unfinished') assert.equal(r.job.status,'review');
+  }
+});
+
+test('a temporary interrupted history entry does not permanently cancel a confirmed quota failure', async () => {
+  const r=rig();
+  await r.tick();
+  r.latest.a=turn('failed','interrupted',null,null);
+  await r.tick();
+  assert.equal(r.job.status,'waiting');
+  r.latest.a=turn('failed');
+  await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('ignoring a lost acknowledgement cannot enable a new booking for that same source', async () => {
+  const r=rig();
+  r.timeout=true;
+  await r.tick(); await r.tick();
+  pick(r,'cancel');
+  pick(r,'reserve');
+  assert.equal(r.state.jobs.length,1);
+  assert.equal(r.service.threadRows()[0].canReserve,false);
+});
+
+test('direct resume also protects a message already in the native queue', async () => {
+  const r=rig();
+  r.pending=[{clientUserMessageId:'user'}];
+  await r.tick(); await r.tick();
+  assert.equal(r.sends.length,0);
+  assert.equal(r.job.status,'review');
+  assert.ok(!r.calls.includes('thread/resume'));
+});
+
+test('rebooking after a preflight refusal clears final state', async () => {
+  const r=rig(false);
+  const pending=[{clientUserMessageId:'user'}];
+  desktopWriter(r,pending); r.quota=limits(false);
+  await r.tick(); pick(r,'reserve');
+  r.quota=limits(true); await r.tick();
+  pick(r,'cancel'); pending.length=0;
+  r.quota=limits(false); await r.tick(61);pick(r,'reserve');
+  r.quota=limits(true); await r.tick();
+  r.latest.a=turn('done','completed',null,r.time);
+  r.latest.a.items[0].clientId=r.added[0].clientUserMessageId;
+  await r.tick();
+  assert.equal(r.job.status,'completed');
+});
+
+test('account change while running carries acknowledgement tracking, not a second start', async () => {
+  for(const queued of [false,true]) {
+    const r=rig();
+    if (queued) desktopWriter(r);
+    await r.tick();pick(r,'followOn');await r.tick();
+    r.account='B';r.onlyLocal=true;
+    await r.tick();
+    assert.equal(r.service.jobs.length,1);
+    assert.equal(r.job.status,queued?'queued':'running');
+    r.latest.a=turn('run1','failed','usageLimitExceeded',r.time);
+    r.latest.a.items[0].clientId=r.job.clientId;
+    await r.tick();
+    assert.equal(r.job.status,'waiting');
+    await r.tick(200);
+    assert.equal((queued?r.added:r.sends).length,2);
+  }
+});
+
+test('missing list and read during a running turn preserve observation until the account changes', async () => {
+  const r=rig();
+  r.latest.a=turn('active','inProgress',null,null);
+  await r.tick();pick(r,'followOn');await r.tick();
+  r.threads=[];await r.tick();
+  r.account='B';r.onlyLocal=true;r.threads=[thread('a')];
+  r.latest.a=turn('active','failed','usageLimitExceeded',r.time-1);
+  await r.tick();await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('automatic handoff does not replay unrelated failures from before arriving on B', async () => {
+  const r=rig();r.latest.a=turn('done','completed',null);
+  await r.tick();pick(r,'followOn');
+  r.account='B';r.threads=[thread('b')];r.latest.b=turn('old');
+  await r.tick();await r.tick();
+  assert.equal(r.sends.length,0);
+});
+
+test('B being temporarily blocked does not bring an ordinary appointment forward',async()=>{
+  const r=rig(false);r.latest.a=turn('done','completed',null);
+  await r.tick();pick(r,'reserve');pick(r,'followOn');
+  r.account='B';r.quota=limits(false);await r.tick();
+  r.quota=limits(true);await r.tick(65);
+  assert.equal(r.sends.length,0);
+  await r.tick(120);
+  assert.equal(r.sends.length,1);
+});
+
+test('a stale reset estimate cannot silently switch an appointment to the weekly window',async()=>{
+  const r=rig(false);r.latest.a=turn('done','completed',null);
+  await r.tick();r.time=1201;pick(r,'reserve');
+  r.quota.rateLimits.primary.resetsAt=2000;
+  await r.tick();
+  assert.equal(r.job.resetAt,2000);
+});
+
+test('a quota error with no end timestamp uses a known post-enable start',async()=>{
+  const r=rig();r.latest.a={...turn('work','failed','usageLimitExceeded',null),startedAt:1001};
+  await r.tick();await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('a broken thread read does not prevent a healthy thread from being discovered',async()=>{
+  const r=rig(); r.threads.push(thread('b'));r.latest.b=turn('second');
+  const request=r.request;
+  r.request=async (m,p)=>{
+    if(m==='thread/turns/list' && p.threadId==='a') throw Object.assign(new Error(),{code:'ETIMEDOUT'});
+    return request(m,p);
+  };
+  await r.tick();await r.tick();
+  assert.equal(r.sends[0].threadId,'b');
+});
+
+test('workspace routing separates accounts with the same display name and tolerates renaming',async()=>{
+  const r=rig(false);let name='team',route='one';
+  const request=r.request;
+  r.request=async(m,p)=>m==='account/read'?{account:{type:'chatgpt',workspaceName:name},userId:'u',workspaceRouting:{chatgptAccountId:route}}:request(m,p);
+  await r.tick();const a=r.service.owner;route='two';await r.tick();
+  assert.notEqual(r.service.owner,a);
+  route='one';name='renamed';await r.tick();
+  assert.equal(r.service.owner,a);
+});
+
+test('cancel issued just after preflight is drained before the durable send record',async()=>{
+  const r=rig();
+  await r.tick();
+  let cancel=false;
+  r.beforeSend=()=>{cancel=true};
+  r.service.controls=()=>{if(cancel) pick(r,'cancel')};
+  await r.tick();
+  assert.equal(r.sends.length,0);
+  assert.equal(r.job.status,'cancelled');
+});
+
+test('switching off automatic after handoff leaves a normal manual booking alone',async()=>{
+  const r=rig(false);
+  r.latest.a=turn('work','completed',null,1000);
+  await r.tick();pick(r,'reserve');pick(r,'followOn');pick(r,'autoOn');
+  r.account='B';await r.tick(); pick(r,'autoOff');
+  await r.tick(200);
+  assert.equal(r.sends.length,1);
+  assert.equal(r.sends[0].input[0].text,'继续');
+});
+
+test('a failed linked lookup does not prevent a different due task from running',async()=>{
+  const r=rig();
+  await r.tick();pick(r,'followOn');
+  r.state.linked.bad='other';
+  const request=r.request;
+  r.request=async(m,p)=>{
+    if(m==='thread/list'&&p.includedThreadIds?.includes('bad')) throw Object.assign(new Error(),{code:-32600});
+    return request(m,p);
+  };
+  await r.tick();
+  assert.equal(r.sends.length,1);
+  assert.ok(r.service.notice);
+});
+
+test('a temporary empty page of turn history does not erase a watched thread',async()=>{
+  const r=rig();
+  r.latest.a=turn('work','inProgress',null,null);
+  await r.tick();pick(r,'followOn');
+  delete r.latest.a;
+  await r.tick();
+  assert.equal(r.state.watched.a?.turnId,'work');
+});
+
+test('a newly enabled automatic watch remembers existing activity on immediate switch',async()=>{
+  const r=rig(false);
+  r.latest.a=turn('work','inProgress',null,null);
+  await r.tick();pick(r,'followOn');pick(r,'autoOn');
+  r.account='B';r.onlyLocal=true;r.latest.a=turn('work','failed','usageLimitExceeded',r.time+1);
+  await r.tick();await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('expired cached quota 5 seconds after reset cannot pin an appointment to secondary',async()=>{
+  const r=rig(false);r.time=1170;r.latest.a=turn('work','completed',null,1170);
+  await r.tick();r.time=1205;pick(r,'reserve');
+  r.quota.rateLimits.primary.resetsAt=2100;
+  await r.tick();
+  assert.equal(r.job.resetAt,2100);
+});
+
+test('ordinary account quota recheck cannot trigger an early appointment after an unrelated limit',async()=>{
+  const r=rig(false);
+  r.latest.a=turn('work','completed',null,1000);
+  await r.tick();pick(r,'reserve');
+  r.quota=limits(false);await r.tick();
+  r.quota=limits(true);await r.tick(62);
+  assert.equal(r.sends.length,0);
+});
+
+test('an activation command on cold start cannot race past a pending cancellation',async()=>{
+  const r=rig();await r.tick();r.restart();
+  r.service.controls=()=>pick(r,'cancel');
+  await r.tick(90);
+  assert.equal(r.job.status,'cancelled');
+  assert.equal(r.sends.length,0);
+});
+
+test('legacy owner survives an upgrade but cannot be adopted by a second workspace',async()=>{
+  const r=rig();await r.tick();const owner=r.service.owner;
+  r.restart();let workspace='first';
+  const request=r.request;
+  r.request=async(m,p)=>m==='account/read'?{...await request(m,p),workspaceRouting:{chatgptAccountId:workspace}}:request(m,p);
+  r.quota=limits(false);
+  await r.tick();
+  assert.equal(r.service.owner,owner);
+  workspace='other';r.quota=limits(true);r.restart();await r.tick();
+  assert.notEqual(r.service.owner,owner);
+  assert.equal(r.sends.length,0);
+  workspace='first';await r.tick();
+  assert.equal(r.sends.length,1);
+});
+
+test('a native message queued during direct resume wins over the automatic request',async()=>{
+  const r=rig();await r.tick();
+  r.beforeSend=()=> {r.pending=[{clientUserMessageId:'user-continued'}]};
+  await r.tick();
+  assert.equal(r.job.status,'review');
   assert.equal(r.sends.length,0);
 });

@@ -48,7 +48,7 @@ export function openStore(dir) {
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
         }
-        if (msg?.action) handle(msg.action, msg.id);
+        if (msg?.action && handle(msg.action, msg.id) === false) continue;
         unlinkSync(path);
       }
     },

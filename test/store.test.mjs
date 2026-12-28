@@ -18,6 +18,7 @@ test('single writer, durable recovery, control messages and snapshot isolated fr
   writeFileSync(join(control, 'writing.tmp'), '{');
   writeFileSync(join(control, 'ready.json'), '\uFEFF{"action":"cancel","id":"task"}');
   const messages = [];
+  db.drain(() => false); // A cold start must not delete commands before the account is known.
   db.drain((...args) => messages.push(args));
   db.drain((...args) => messages.push(args));
   assert.deepEqual(messages, [['cancel', 'task']]);

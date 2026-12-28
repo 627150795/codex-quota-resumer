@@ -20,6 +20,8 @@ const unresolved = turn => turn.status === 'inProgress'
 const matchesSource = (job, turn) => turn?.id === job.sourceId
   && (job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
 const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
+const outstanding = j => waiting(j) || tracking(j);
+const threadFailure = error => [-32603, -32600, 'EPIPE', 'ETIMEDOUT', 'EPROTO'].includes(error.code);
 const DAY = 86400;
 
 export function describeFailure(error) {
@@ -61,8 +63,8 @@ const listParams = {
 };
 
 export class Resumer {
-  constructor({ state, save, reader, worker, clock = now, record = () => {} }) {
-    Object.assign(this, { state, save, reader, worker, clock, record });
+  constructor({ state, save, reader, worker, clock = now, record = () => {}, controls = () => {} }) {
+    Object.assign(this, { state, save, reader, worker, clock, record, controls });
     this.cache = new Map();
     this.threads = new Map();
     state.autoSince ??= {};
@@ -145,7 +147,8 @@ export class Resumer {
       rows.push({
         threadId: t.id, title: titleOf(t), project: t.cwd ? basename(t.cwd) : '',
         updatedAt: last.activity, turnId: last.id, status: last.status,
-        canReserve: !job && ['completed', 'quota', 'inProgress'].includes(last.status),
+        canReserve: !job && ['completed', 'quota', 'inProgress'].includes(last.status)
+          && !this.state.jobs.some(j => j.threadId === t.id && j.sourceId === last.id && j.sentAt),
         pending: job ? (job.manual ? '已预约' : '全自动处理中') : null,
       });
     }
@@ -156,19 +159,20 @@ export class Resumer {
     const row = this.threadRows().find(t => t.threadId === threadId);
     if (!row?.canReserve || row.turnId !== turnId) return;
     const id = threadId + '/once/' + turnId;
-    let job = this.jobs.find(j => j.id === id);
-    if (job && (job.status !== 'cancelled' || job.sentAt)) return;
-    if (!job) {
-      job = { id, threadId, owner: this.owner, title: row.title, sourceId: turnId, manual: true };
-      this.state.jobs.push(job);
-    }
+    const old = this.jobs.find(j => j.id === id);
+    if (old && (old.status !== 'cancelled' || old.sentAt)) return;
+    const job = { id, threadId, owner: this.owner, title: row.title, sourceId: turnId, manual: true };
+    if (old) this.state.jobs.splice(this.state.jobs.indexOf(old), 1, job);
+    else this.state.jobs.push(job);
     const time = this.clock();
     if (this.state.follow && this.state.linked[threadId]) job.origin = this.state.linked[threadId];
-    const resetAt = nextReset(this.quota, time);
+    const fresh = this.quota && time - this.quota.checkedAt < 65 &&
+      ![this.quota.primary, this.quota.secondary].some(w => w?.resetsAt && w.resetsAt <= time);
+    const resetAt = fresh ? nextReset(this.quota, time) : null;
     this.change(job, 'waiting', '下次额度刷新后发送「继续」', {
       resetAt, dueAt: resetAt, notBefore: time,
       window: this.quota?.primary?.resetsAt === resetAt ? 'primary' : 'secondary',
-      sawLimit: this.quota?.allowed === false && time - this.quota.checkedAt < 65,
+      sawLimit: !!fresh && this.quota.allowed === false, bookedWhileRunning: row.status === 'inProgress',
     });
     this.nextQuota = 0;
   }
@@ -185,24 +189,21 @@ export class Resumer {
     if (action === 'followOn') {
       this.state.follow = this.owner;
       this.state.linked ??= {};
-      if (this.automatic) {
-        this.state.watched = Object.fromEntries(this.threadRows().filter(t => t.status === 'inProgress')
-          .map(t => [t.threadId, { owner: this.owner, turnId: t.turnId }]));
-      }
     } else if (action === 'followOff') {
       delete this.state.follow;
       delete this.state.linked;
       delete this.state.watched;
-      for (const j of this.jobs.filter(j => waiting(j) && j.origin)) {
+      for (const j of this.jobs.filter(j => outstanding(j) && j.origin)) {
         if (!j.manual && this.automatic) this.state.autoSince[j.origin] ??= this.clock();
         j.owner = j.origin;
-        j.detail = '已关闭跨账号续跑，等待原账号复查';
+        if (waiting(j)) j.detail = '已关闭跨账号续跑，等待原账号复查';
         delete j.origin;
       }
       this.threads.clear();
       this.cache.clear();
     } else if (action === 'autoOn' && !this.automatic) {
       this.state.autoSince[this.owner] = this.clock();
+      this.cache.forEach(row => { row.until = 0; });
     } else if (action === 'autoOff') {
       delete this.state.watched;
       delete this.state.autoSince[this.owner];
@@ -215,13 +216,35 @@ export class Resumer {
         this.change(job, 'cancelled', '已取消续跑');
       }
     }
+    if (['autoOn','followOn'].includes(action) && this.automatic && this.state.follow) {
+      this.state.watched ??= {};
+      for (const row of this.threadRows().filter(t => t.status === 'inProgress')) {
+        this.state.watched[row.threadId] = { owner: this.owner, turnId: row.turnId };
+      }
+    }
     this.save();
   }
 
   async account(client = this.reader) {
-    const { userId, account } = await client.request('account/read', { refreshToken: false });
+    const { userId, account, workspaceRouting } = await client.request('account/read', { refreshToken: false });
     if (account?.type !== 'chatgpt' || !(userId || account.email)) throw new Error('请先使用 ChatGPT 账号登录 Codex 桌面版');
-    return createHash('sha256').update(JSON.stringify([userId || account.email, account.workspaceName])).digest('hex');
+    const hash = parts => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    const legacy = hash([userId || account.email, account.workspaceName]);
+    if (!workspaceRouting?.chatgptAccountId) {
+      if (Object.values(this.state.routes || {}).includes(legacy)) throw new Error('无法核对工作区，暂停续跑');
+      return legacy;
+    }
+    const route = hash(['route', userId || account.email, workspaceRouting.chatgptAccountId]);
+    // Bind an existing installation's owner once. New workspaces use stable IDs.
+    if (this.state.routes?.[route]) return this.state.routes[route];
+    if (client === this.reader && !Object.values(this.state.routes || {}).includes(legacy)
+        && (this.state.follow === legacy || this.state.autoSince[legacy] || this.state.jobs.some(j => j.owner === legacy || j.origin === legacy))) {
+      this.state.routes ??= {};
+      this.state.routes[route] = legacy;
+      this.save();
+      return legacy;
+    }
+    return route;
   }
 
   async latest(threadId) {
@@ -239,6 +262,7 @@ export class Resumer {
     const delay = this.jobs.some(waiting) ? 60 : 300;
     this.nextQuota = Math.min(time + delay, (this.quota.reset || Infinity) + 3);
     for (const job of this.jobs.filter(waiting)) {
+      const firstReading = job.manual && !job.resetAt;
       if (job.manual && !job.resetAt) {
         job.resetAt = nextReset(this.quota, time);
         if (job.resetAt) this.change(job, 'waiting', job.detail, {
@@ -249,7 +273,7 @@ export class Resumer {
       if (this.quota.allowed !== true) {
         const dueAt = this.quota.reset || (job.manual && job.resetAt > time ? job.resetAt : null);
         this.change(job, 'waiting', this.quota.allowed === false ? '等待额度恢复' : '额度未知，稍后复查', {
-          dueAt, sawLimit: job.sawLimit || this.quota.allowed === false,
+          dueAt, sawLimit: job.sawLimit || ((!job.manual || firstReading) && this.quota.allowed === false),
         });
       }
     }
@@ -262,8 +286,12 @@ export class Resumer {
     const active = this.jobs.filter(j => j.threadId === thread.id);
     for (const job of active) {
       if (tracking(job)) {
-        const mine = turn.id === job.resultId || turn.items?.some(i => i.clientId === job.clientId);
+        const mine = turn.id === job.resultId || (job.clientId && turn.items?.some(i => i.clientId === job.clientId));
         if (mine) {
+          if (turn.status === 'interrupted' && unresolved(turn) && this.clock() - job.sentAt > 120) {
+            if (job.status !== 'review') this.change(job, 'review', '轮次缺少结束记录，等待核对，不重复发送');
+            return;
+          }
           this.result(job, turn);
           return;
         }
@@ -276,6 +304,7 @@ export class Resumer {
         this.change(job, 'superseded', '会话已有后续操作，停止接管');
       }
       if (waiting(job)) {
+        if (job.sourceId === turn.id && unresolved(turn)) return;
         if (job.previousId === turn.id) return; // Worker event arrived before the history write.
         if (!matchesSource(job, turn)) {
           this.change(job, 'superseded', '原会话已更新，无需续跑');
@@ -286,8 +315,10 @@ export class Resumer {
     if (this.state.jobs.some(j => j.threadId === thread.id && (j.sourceId === turn.id || j.previousId === turn.id || j.resultId === turn.id
         || turn.items.some(i => j.clientId && i.clientId === j.clientId)))) return;
 
-    if (!this.automatic || !turn.completedAt || turn.completedAt <= this.state.autoSince[this.owner]
-        || turn.completedAt < this.clock() - DAY) return;
+    const ended = turn.completedAt || turn.startedAt;
+    const since = this.state.linked?.[thread.id] ? this.state.autoSince[this.owner]
+      : Math.max(this.state.autoSince[this.owner], this.state.joinedAt?.[this.owner] || 0);
+    if (!this.automatic || !ended || ended <= since || ended < this.clock() - DAY) return;
     const job = {
       id: thread.id + '/' + turn.id, threadId: thread.id, sourceId: turn.id,
       owner: this.owner, title: titleOf(thread), manual: false, notBefore: this.clock() + 15,
@@ -305,7 +336,7 @@ export class Resumer {
       if (job.status !== 'running') this.change(job, 'running', '正在原会话中继续');
       return;
     }
-    if (isQuota(turn) && !job.manual && this.automatic) {
+    if (isQuota(turn) && !job.manual && this.state.autoSince[job.owner]) {
       // Only a confirmed new quota failure may create another automatic attempt.
       const misses = job.sawLimit ? 0 : (job.misses || 0) + 1;
       const hold = misses >= 3;
@@ -344,14 +375,18 @@ export class Resumer {
         for (const [id, watched] of Object.entries(this.state.watched || {})) {
           this.state.linked[id] ??= watched.owner;
         }
-        for (const j of this.state.jobs.filter(j => j.owner === previous && waiting(j) && !j.sentAt)) {
+        for (const j of this.state.jobs.filter(j => j.owner === previous && outstanding(j))) {
           j.origin ??= previous;
           if (!j.manual) this.state.linked[j.threadId] ??= j.origin;
           j.owner = owner;
-          j.dueAt = null;
-          j.detail = '账号已切换，正在核对会话与额度';
+          if (waiting(j)) {
+            j.dueAt = null;
+            j.detail = '账号已切换，正在核对会话与额度';
+          }
         }
         if (this.state.autoSince[previous]) {
+          this.state.joinedAt ??= {};
+          this.state.joinedAt[owner] = this.state.autoSince[owner] || this.clock();
           this.state.autoSince[owner] = this.state.autoSince[previous];
           delete this.state.autoSince[previous];
         }
@@ -379,24 +414,33 @@ export class Resumer {
     // Only look up specific opted-in queue entries outside the account's normal list.
     const watched = this.state.watched || {};
     const localOnly = new Set();
+    const skipped = new Set();
+    const lookup = async (id, archived, currentAccountOnly) => {
+      try {
+        const { data } = await this.reader.request('thread/list', {
+          ...listParams, archived, currentAccountOnly, includedThreadIds: [id],
+        });
+        return data.find(t => t.id === id);
+      } catch (error) {
+        if (!threadFailure(error)) throw error;
+        skipped.add(id);
+      }
+    };
     const linked = this.state.follow && this.automatic ? this.state.linked : {};
     const extra = new Set([...Object.keys(linked), ...Object.keys(watched), ...this.jobs.filter(j => j.origin && (waiting(j) || tracking(j))).map(j => j.threadId)]);
     for (const threadId of extra) {
       if (!this.state.follow || listed.has(threadId)) continue;
-      const { data } = await this.reader.request('thread/list', {
-        ...listParams, currentAccountOnly: false, includedThreadIds: [threadId],
-      });
-      const local = data.find(t => t.id === threadId && interactive(t));
-      if (local && this.state.follow) {
+      const local = await lookup(threadId, false, false);
+      if (local && interactive(local) && this.state.follow) {
         listed.set(local.id, local);
         localOnly.add(local.id);
       }
     }
-    let skipped = 0;
     for (const thread of listed.values()) {
       const stamp = signature(thread);
       const cached = this.cache.get(thread.id);
-      if (!pending.has(thread.id) && cached?.key === stamp.key && cached.until > this.clock()) continue;
+      if (!pending.has(thread.id) && !watched[thread.id] && cached?.status !== 'inProgress'
+          && cached?.key === stamp.key && cached.until > this.clock()) continue;
       try {
         const live = this.workers.get(thread.id);
         if (live) {
@@ -408,8 +452,12 @@ export class Resumer {
           this.workers.delete(thread.id);
         }
         const turn = await this.latest(thread.id);
+        if (!turn?.id && (pending.has(thread.id) || watched[thread.id])) {
+          skipped.add(thread.id);
+          continue;
+        }
         if (isQuota(turn)) {
-          for (const j of this.jobs.filter(j => j.origin && j.manual && waiting(j) && j.threadId === thread.id && j.sourceId === turn.id)) {
+          for (const j of this.jobs.filter(j => (j.origin || j.bookedWhileRunning) && j.manual && waiting(j) && j.threadId === thread.id && j.sourceId === turn.id)) {
             if (!j.sawLimit) this.change(j, 'waiting', '原任务因额度中断，等待当前账号额度', { sawLimit: true });
           }
         }
@@ -428,21 +476,24 @@ export class Resumer {
           status: isQuota(turn) ? 'quota' : busy(thread) || (turn && unresolved(turn)) ? 'inProgress' : turn?.status,
         });
       } catch (error) {
-        if (error.code !== -32603 && error.code !== -32600) throw error;
+        if (!threadFailure(error)) throw error;
         for (const job of this.jobs.filter(j => j.threadId === thread.id && waiting(j) && j.notBefore <= this.clock())) {
           this.retry(job, error);
         }
-        skipped++;
+        skipped.add(thread.id);
       }
     }
     for (const id of pending) {
       if (listed.has(id)) continue;
-      const { data } = await this.reader.request('thread/list', { ...listParams, archived: true, includedThreadIds: [id] });
-      if (data.some(t => t.id === id)) {
+      const cross = this.state.follow && this.jobs.some(j => j.threadId === id && j.origin);
+      if (await lookup(id, true, !cross)) {
         for (const j of this.jobs.filter(j => j.threadId === id && (waiting(j) || tracking(j)))) {
           this.change(j, 'superseded', '会话已归档');
         }
       } else {
+        for (const j of this.jobs.filter(j => j.threadId === id && tracking(j) && j.status !== 'review' && this.clock() - j.sentAt > 120)) {
+          this.change(j, 'review', '已提交的会话暂不可见，将继续核对，不重复发送');
+        }
         for (const j of this.jobs.filter(j => waiting(j) && j.threadId === id && j.notBefore <= this.clock())) {
           this.retry(j, { stage: 'thread/list', code: 'ENOSESSION', reason: '未找到原会话，请核对登录账号' });
         }
@@ -450,7 +501,13 @@ export class Resumer {
     }
     if (this.state.follow && this.automatic) {
       const next = {};
+      for (const [id, prior] of Object.entries(watched)) {
+        if ((!listed.has(id) || skipped.has(id)) && this.clock() - (prior.seenAt || this.clock()) < DAY) {
+          next[id] = { ...prior, seenAt: prior.seenAt || this.clock() };
+        }
+      }
       for (const id of listed.keys()) {
+        if (skipped.has(id)) continue;
         const row = this.cache.get(id);
         if (localOnly.has(id) && !linked[id] && watched[id]?.turnId !== row?.id) continue;
         if (row?.user && row.status === 'inProgress' && row.activity >= this.clock() - DAY) {
@@ -460,8 +517,27 @@ export class Resumer {
       if (JSON.stringify(next) !== JSON.stringify(watched)) { this.state.watched = next; this.save(); }
     }
     this.lastScanAt = this.clock();
-    this.notice = skipped ? skipped + ' 个会话暂时无法读取，将重试' : '';
+    const notice = skipped.size ? skipped.size + ' 个会话暂时无法读取，将重试' : '';
+    if (notice && notice !== this.notice) {
+      this.record({ at: this.clock(), status: '部分扫描失败', detail: notice });
+    }
+    this.notice = notice;
+    this.skipped = skipped;
     return listed;
+  }
+
+  async queueClear(worker, job, clientId, ready) {
+    const pending = await worker.request('thread/queue/list', { threadId: job.threadId, limit: 100 });
+    if (!ready()) return false;
+    if (pending.data.some(item => item.clientUserMessageId === clientId)) {
+      this.change(job, 'queued', 'Codex 已有这条指令，等待原进程接收', { sentAt: this.clock(), clientId });
+      return false;
+    }
+    if (pending.data.length || pending.nextCursor) {
+      this.change(job, 'review', '原会话已有排队消息，未追加续跑指令', { final: true });
+      return false;
+    }
+    return true;
   }
 
   async submit(job) {
@@ -477,6 +553,8 @@ export class Resumer {
         this.reconnectAt = this.nextQuota = 0;
         return;
       }
+      const clientId = 'resumer-v2-' + job.sourceId;
+      if (!await this.queueClear(worker, job, clientId, ready)) return;
       this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '准备恢复', attempt: (job.attempt || 0) + 1 });
       const resumed = await this.resume(worker, job);
       const { thread } = resumed;
@@ -498,25 +576,11 @@ export class Resumer {
       const current = data.find(t => t.id === threadId);
       if (!current) throw Object.assign(new Error(), { stage: 'thread/list', code: 'ENOSESSION', reason: '无法核对原会话' });
       if (!interactive(current) || busy(current)) return;
-      const last = await this.latest(threadId);
-      if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
+      if (!await this.queueClear(worker, job, clientId, ready)) return;
       if (await this.account(worker) !== job.owner || !ready()) return;
-      const clientId = 'resumer-v2-' + job.sourceId;
-      if (nativeQueue) {
-        const pending = await worker.request('thread/queue/list', { threadId, limit: 100 });
-        if (!ready()) return;
-        if (pending.data.some(item => item.clientUserMessageId === clientId)) {
-          this.change(job, 'queued', 'Codex 已有这条指令，等待原进程接收', { sentAt: this.clock(), clientId });
-          return;
-        }
-        if (pending.data.length || pending.nextCursor) {
-          this.change(job, 'review', '原会话已有排队消息，未追加续跑指令', { final: true });
-          return;
-        }
-        const fresh = await this.latest(threadId);
-        if (!matchesSource(job, fresh) || unresolved(fresh) || !hasUser(fresh)
-            || await this.account() !== job.owner || !ready()) return;
-      }
+      const last = await this.latest(threadId);
+      this.controls();
+      if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
       // Persist intent BEFORE writing to the pipe. A missing ack is ambiguous.
       this.change(job, 'submitting', '正在发送续跑指令', { sentAt: this.clock(), clientId });
       let response;
@@ -550,6 +614,7 @@ export class Resumer {
 
   async tick() {
     const listed = await this.scan();
+    this.controls();
     for (const [threadId, worker] of this.workers) {
       if (!this.state.jobs.some(j => j.threadId === threadId && tracking(j))) {
         worker.close();
@@ -558,8 +623,7 @@ export class Resumer {
     }
     if (this.clock() >= this.nextQuota) await this.readQuota();
     if (this.quitting || !this.quota?.allowed) return;
-    if (this.jobs.some(j => j.status === 'running')) return;
-    const due = this.jobs.filter(j => waiting(j) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
+    const due = this.jobs.filter(j => waiting(j) && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
       && !busy(listed.get(j.threadId))).sort((a, b) => a.notBefore - b.notBefore);
     for (const job of due) {
       try {

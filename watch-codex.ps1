@@ -253,11 +253,20 @@ function Sync-Dashboard {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $script:fault = ''
     try {
-        $script:data = Read-Dashboard
-        $process = if ($data.pid) {
-            Get-Process -Id $data.pid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'node'
+        try { $script:data = Read-Dashboard } catch {
+            $script:data = $null
+            $script:fault = '状态文件暂时无法读取，正在重新连接。'
         }
-        if (-not $process -and $worker -and -not $worker.HasExited) { $process = $worker }
+        $process = if ($worker -and -not $worker.HasExited) { $worker }
+        if (-not $process -and $data.pid) {
+            # A previous PID may now belong to an unrelated Node application.
+            $candidate = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$data.pid)" -ErrorAction SilentlyContinue
+            if ($candidate.Name -eq 'node.exe' -and $candidate.CommandLine -match 'codex-quota-resumer\.mjs' -and
+                $candidate.CommandLine.IndexOf($DataDir,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $script:worker = Get-Process -Id $data.pid -ErrorAction SilentlyContinue
+                $process = $worker
+            }
+        }
         if (-not $process -and $now -ge $script:restartAt) {
             $script:restartAt = $now + 30
             $node = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin\node.exe'
@@ -275,15 +284,25 @@ function Sync-Dashboard {
             $script:worker = Start-Process -FilePath $node -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
             $process = $worker
         }
-        $script:stale = -not $process -or $now - $data.updatedAt -gt 20
+        $script:stale = -not $process -or $data.pid -ne $process.Id -or $now - $data.updatedAt -gt 20
         if (-not $process) { $script:fault = '后台服务已退出，稍后自动重试。请检查 Node.js 和 Codex CLI。' }
         elseif (-not $data.updatedAt) { $script:fault = '等待后台服务启动…' }
         elseif ($stale) { $script:fault = '服务心跳已过期，当前显示上次记录。' }
+        elseif ($data.online -and $data.lastScanAt -and $now - $data.lastScanAt -gt 180) {
+            $script:fault = '超过 3 分钟未完成扫描，续跑可能延迟。请查看重试日志。'
+        }
     } catch {
         $script:stale = $true
         $script:fault = "服务连接失败。$($_.Exception.Message)"
     }
 
+    if ($fault) {
+        if (-not $script:faultSince) { $script:faultSince = $now }
+        if ($now - $script:faultSince -ge 20 -and -not $script:faultNotified) {
+            Send-Notice $fault 'Warning'
+            $script:faultNotified = $true
+        }
+    } else { $script:faultSince = 0; $script:faultNotified = $false }
     if ($data -and -not $stale) {
         $next = @{}
         foreach ($job in $data.jobs) {
@@ -297,10 +316,10 @@ function Sync-Dashboard {
                 Send-Notice "任务$($labels[$job.status])。点击查看续跑面板。"
             }
         }
-        if (-not $data.online -and $data.notice -and -not $script:offlineNotified -and -not $data.quitting) {
+        if ($data.notice -and -not $script:offlineNotified -and -not $data.quitting) {
             Send-Notice $data.notice 'Warning'
             $script:offlineNotified = $true
-        } elseif ($data.online) { $script:offlineNotified = $false }
+        } elseif (-not $data.notice) { $script:offlineNotified = $false }
         $script:previous = $next
     }
     Set-View
@@ -321,7 +340,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.0.2'
+    $window.Title = 'Codex 续跑助手 2.0.3'
     $window.Content = $panel
     $window.Width = 816
     $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)

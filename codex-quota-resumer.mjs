@@ -21,7 +21,7 @@ if (values.check) {
   const dir = resolve(values['data-dir'] || join(process.env.LOCALAPPDATA, 'CodexQuotaResumer', 'v2'));
   const store = openStore(dir);
   const service = new Resumer({
-    ...store, reader, worker: () => new CodexClient({
+    ...store, reader, controls, worker: () => new CodexClient({
       onEvent: (method, params) => service.event(method, params),
       onRequest: (_, params) => service.event('approval', params),
     }),
@@ -36,7 +36,7 @@ if (values.check) {
       .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt }) =>
         ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.2',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.3',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
@@ -46,17 +46,22 @@ if (values.check) {
     }
   }
   const heartbeat = setInterval(publish, 3000);
-  const control = setInterval(() => store.drain((action, id) => {
-    service.command(action, id);
-    nextScan = 0;
-    publish();
-  }), 500);
+  function controls() {
+    store.drain((action, id) => {
+      // Retain owner-scoped commands until the startup scan can validate them.
+      if (!service.lastScanAt && !['quit', 'refresh'].includes(action)) return false;
+      service.command(action, id);
+      nextScan = 0;
+      publish();
+    });
+  }
+  const control = setInterval(controls, 500);
   const quit = () => service.command('quit');
   process.once('SIGINT', quit);
   process.once('SIGTERM', quit);
   publish();
   try {
-    while (!service.quitting || service.jobs.some(j => ['running', 'submitting'].includes(j.status))) {
+    while (!service.quitting || service.workers.size) {
       if (nextScan > now()) {
         await sleep(500);
         continue;
