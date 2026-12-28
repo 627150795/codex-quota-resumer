@@ -71,6 +71,7 @@ function Get-Row($Item, $Queued) {
     }
     $label = $labels[$Item.status]
     if ($Item.failure) { $label = '待重试'; $colors = $amber }
+    if ($Item.switchToken) { $label = '待确认'; $colors = $amber }
     $detail = if ($Queued) {
         $when = if ($Item.dueAt) { Format-Moment $Item.dueAt }
         (@($when,$Item.detail) | Where-Object { $_ }) -join '   ·   '
@@ -79,6 +80,9 @@ function Get-Row($Item, $Queued) {
     }
     [pscustomobject]@{
         Id=$Item.id; ThreadId=$Item.threadId; TurnId=$Item.turnId; Title=($Item.title -replace '\s+',' ')
+        Token=$Item.switchToken
+        Confirm=$(if ($Queued -and $Item.switchToken) { 'Visible' } else { 'Collapsed' })
+        CanConfirm=($data.online -and -not $stale -and $data.quota.allowed -eq $true)
         Label=$label; Color=$colors[0]; Badge=$colors[1]; Tint='Transparent'; Detail=$detail
         Reserve=$(if (-not $Queued -and $tabName -eq 'Manual' -and $Item.canReserve) { 'Visible' } else { 'Collapsed' })
         Cancel=$(if ($Queued -and $Item.status -in 'waiting','review') { 'Visible' } else { 'Collapsed' })
@@ -110,6 +114,8 @@ function Set-View {
     if ($fault) { $warnings += $fault }
     if ($data.notice) { $warnings += $data.notice }
     if ($data.logError) { $warnings += $data.logError }
+    $held = @($data.jobs | Where-Object switchToken)
+    if ($held.Count) { $warnings += "已切换账号，$($held.Count) 项暂停。请在全自动或手动队列逐项确认，或自行在原会话继续。" }
     $failed = @($data.jobs | Where-Object { $_.failure -or $_.status -eq 'review' })
     if ($failed.Count) {
         $job = $failed[0]
@@ -158,7 +164,7 @@ function Set-View {
     }
     $ui.Pending.Visibility = if ($jobs.Count) { 'Visible' } else { 'Collapsed' }
     $ui.QueuedScroll.MaxHeight = if ($panel.ActualHeight -lt 680 -or $warnings.Count) { 62 } else { 124 }
-    $key = "$tabName|" + (ConvertTo-Json -InputObject $jobs -Compress -Depth 4)
+    $key = "$tabName|$stale|$($data.online)|$($data.quota.allowed)|" + (ConvertTo-Json -InputObject $jobs -Compress -Depth 4)
     if ($key -ne $script:lastList) {
         $ui.Jobs.ItemsSource = @($jobs | ForEach-Object { Get-Row $_ $true })
         $script:lastList = $key
@@ -306,9 +312,11 @@ function Sync-Dashboard {
     if ($data -and -not $stale) {
         $next = @{}
         foreach ($job in $data.jobs) {
-            $next[$job.id] = if ($job.failure) { $job.failure } else { $job.status }
+            $next[$job.id] = if ($job.switchToken) { $job.switchToken } elseif ($job.failure) { $job.failure } else { $job.status }
             if ($previous -and $previous[$job.id] -eq $next[$job.id]) { continue }
-            if ($job.failure) {
+            if ($job.switchToken) {
+                Send-Notice '账号已切换，旧任务已暂停。点击打开面板，逐项确认续跑。' 'Warning'
+            } elseif ($job.failure) {
                 Send-Notice "续跑失败 · $($job.failure)。$(Format-Moment $job.dueAt) 复查，点击查看日志入口。" 'Warning'
             } elseif ($job.status -eq 'review') {
                 Send-Notice "续跑待核对 · $($job.detail)" 'Warning'
@@ -340,7 +348,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.0.3'
+    $window.Title = 'Codex 续跑助手 2.0.4'
     $window.Content = $panel
     $window.Width = 816
     $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)
@@ -379,7 +387,7 @@ try {
         $enable = $ui.Follow.IsChecked
         $ui.Follow.IsChecked = [bool]$data.follow
         if ($enable) {
-            $answer = [Windows.MessageBox]::Show($window,'开启后，每次切换账号都会将待续跑任务交给新账号，原会话内容可能发送到新账号或工作区，并消耗其额度。仅在你有权共享这些内容时开启。确定开启吗？',$window.Title,'YesNo','Warning','No')
+            $answer = [Windows.MessageBox]::Show($window,'新账号有额度时，旧任务需逐项确认。新账号也已耗尽时，会在额度恢复后自动继续。原会话内容可能发送到新账号或工作区，并消耗其额度。确定开启吗？',$window.Title,'YesNo','Warning','No')
             if ($answer -ne 'Yes') { return }
         }
         $action = if ($enable) { 'followOn' } else { 'followOff' }
@@ -408,7 +416,7 @@ try {
             return
         }
         if ($stale) { Send-Notice '后台服务尚未连接，请稍后重试。'; return }
-        $target = @{owner=$data.owner; threadId=$row.ThreadId; turnId=$row.TurnId; id=$row.Id}
+        $target = @{owner=$data.owner; threadId=$row.ThreadId; turnId=$row.TurnId; id=$row.Id; token=$row.Token}
         if (Write-Command $button.Tag $target) {
             $button.IsEnabled = $false
             $script:lastThreads = $script:lastList = $null

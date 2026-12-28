@@ -71,6 +71,7 @@
           </StackPanel>
           <StackPanel Grid.Column="2" Orientation="Horizontal">
             <Button Content="打开会话" Tag="open" Style="{StaticResource Link}"/>
+            <Button Content="确认续跑" Tag="confirmSwitch" Visibility="{Binding Confirm}" IsEnabled="{Binding CanConfirm}" FontSize="13" Height="30" Padding="10,0" Background="#EAF2FF" Foreground="#155ABB" BorderBrush="#CFE2FF"/>
             <Button Content="加入队列" Tag="reserve" Visibility="{Binding Reserve}" FontSize="13" Height="30" Padding="10,0" Margin="6,0,0,0" Background="#EAF2FF" Foreground="#155ABB" BorderBrush="#CFE2FF"/>
             <Button Content="{Binding Dismiss}" Tag="cancel" Visibility="{Binding Cancel}" Style="{StaticResource Link}" Foreground="#AF422D"/>
           </StackPanel>
@@ -103,7 +104,7 @@
         </StackPanel>
       </Border>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-        <CheckBox x:Name="Follow" Content="跨账号续跑" VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="0,0,18,0" ToolTip="切换账号后，用新账号的额度继续原会话。仅在信任所有登录账号时开启。"/>
+        <CheckBox x:Name="Follow" Content="跨账号续跑" VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="0,0,18,0" ToolTip="切到有额度的账号后，旧任务需逐项确认。若新账号也已耗尽，将等待额度恢复。"/>
         <Button x:Name="Refresh" Margin="0,0,9,0">
           <StackPanel Orientation="Horizontal">
             <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0"/>

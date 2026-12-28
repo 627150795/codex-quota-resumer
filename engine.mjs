@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -95,6 +95,7 @@ export class Resumer {
   }
 
   change(job, status, detail, extra = {}) {
+    if (!['waiting','running','submitting','queued','review'].includes(status)) delete job.switchToken;
     const changed = status !== job.status || detail !== job.detail || (extra.dueAt ?? null) !== job.dueAt;
     if (status !== 'waiting') delete job.failure;
     Object.assign(job, { status, detail, updatedAt: this.clock(), dueAt: null }, extra);
@@ -186,17 +187,27 @@ export class Resumer {
     }
     if (!this.owner || target?.owner !== this.owner) return;
     if (action === 'reserve') return this.reserve(target);
+    if (action === 'confirmSwitch') {
+      const job = this.jobs.find(j => j.id === target.id && waiting(j));
+      if (!job?.switchToken || job.switchToken !== target.token || this.quota?.allowed !== true) return;
+      delete job.switchToken;
+      this.change(job, 'waiting', '已确认使用当前账号，等待复查原会话');
+      this.nextQuota = 0;
+      return;
+    }
     if (action === 'followOn') {
       this.state.follow = this.owner;
       this.state.linked ??= {};
     } else if (action === 'followOff') {
       delete this.state.follow;
+      delete this.state.switchTurns;
       delete this.state.linked;
       delete this.state.watched;
       for (const j of this.jobs.filter(j => outstanding(j) && j.origin)) {
         if (!j.manual && this.automatic) this.state.autoSince[j.origin] ??= this.clock();
         j.owner = j.origin;
         if (waiting(j)) j.detail = '已关闭跨账号续跑，等待原账号复查';
+        delete j.switchToken;
         delete j.origin;
       }
       this.threads.clear();
@@ -258,6 +269,15 @@ export class Resumer {
     this.quota = null;
     const data = await this.reader.request('account/rateLimits/read', { excludeResetCreditDetails: true }, 20000);
     this.quota = quotaSnapshot(data, this.clock());
+    // Only a confirmed block on the first reading permits unattended recovery.
+    if (this.state.checkSwitch === this.owner) {
+      if (this.quota.allowed === false) {
+        for (const j of this.jobs) delete j.switchToken;
+        delete this.state.switchTurns;
+      }
+      delete this.state.checkSwitch;
+      this.save();
+    }
     const time = this.clock();
     const delay = this.jobs.some(waiting) ? 60 : 300;
     this.nextQuota = Math.min(time + delay, (this.quota.reset || Infinity) + 3);
@@ -270,6 +290,10 @@ export class Resumer {
         });
       }
       if (job.manual && job.resetAt > time) this.nextQuota = Math.min(this.nextQuota, job.resetAt + 1);
+      if (job.switchToken) {
+        this.change(job, 'waiting', '切换账号后暂停，需手动确认');
+        continue;
+      }
       if (this.quota.allowed !== true) {
         const dueAt = this.quota.reset || (job.manual && job.resetAt > time ? job.resetAt : null);
         this.change(job, 'waiting', this.quota.allowed === false ? '等待额度恢复' : '额度未知，稍后复查', {
@@ -324,6 +348,7 @@ export class Resumer {
       owner: this.owner, title: titleOf(thread), manual: false, notBefore: this.clock() + 15,
     };
     if (this.state.follow && this.state.linked[thread.id]) job.origin = this.state.linked[thread.id];
+    if (this.state.switchTurns?.[thread.id] === turn.id) job.switchToken = randomUUID();
     this.state.jobs.push(job);
     this.change(job, 'waiting', '额度中断，等待复查');
     this.nextQuota = 0;
@@ -371,6 +396,22 @@ export class Resumer {
     const owner = await this.account();
     if (owner !== this.owner) {
       const previous = this.state.follow;
+      const last = this.state.lastOwner || previous;
+      // Upgrading while a transfer is pending must not implicitly approve it.
+      if (!this.state.lastOwner && owner === previous) {
+        for (const job of this.state.jobs.filter(j => j.owner === owner && j.origin && outstanding(j))) {
+          job.switchToken ??= randomUUID();
+        }
+      }
+      if (last && last !== owner) {
+        this.state.checkSwitch = owner;
+        this.state.switchTurns = Object.fromEntries(Object.entries(this.state.watched || {}).map(([id,w]) => [id,w.turnId]));
+        for (const j of this.state.jobs.filter(j => outstanding(j) && (j.owner === owner || j.owner === previous))) {
+          j.switchToken = randomUUID();
+        }
+        this.record({ at: this.clock(), status: '检测到账号切换', detail: '暂停旧任务，核对新账号额度' });
+      }
+      this.state.lastOwner = owner;
       if (previous && previous !== owner) {
         for (const [id, watched] of Object.entries(this.state.watched || {})) {
           this.state.linked[id] ??= watched.owner;
@@ -394,6 +435,7 @@ export class Resumer {
         this.save();
       }
       this.owner = owner;
+      this.save();
       this.threads.clear();
       this.cache.clear();
       this.quota = null;
@@ -542,7 +584,7 @@ export class Resumer {
 
   async submit(job) {
     const threadId = job.threadId;
-    const ready = () => waiting(job) && job.owner === this.owner && (!job.origin || this.state.follow) && !this.quitting && (job.manual
+    const ready = () => waiting(job) && !job.switchToken && job.owner === this.owner && (!job.origin || this.state.follow) && !this.quitting && (job.manual
       ? job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
@@ -623,7 +665,7 @@ export class Resumer {
     }
     if (this.clock() >= this.nextQuota) await this.readQuota();
     if (this.quitting || !this.quota?.allowed) return;
-    const due = this.jobs.filter(j => waiting(j) && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
+    const due = this.jobs.filter(j => waiting(j) && !j.switchToken && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
       && !busy(listed.get(j.threadId))).sort((a, b) => a.notBefore - b.notBefore);
     for (const job of due) {
       try {

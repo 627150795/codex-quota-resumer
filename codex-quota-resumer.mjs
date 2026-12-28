@@ -33,10 +33,11 @@ if (values.check) {
   function publish() {
     const threads = service.threadRows();
     const jobs = service.jobs.filter(j => ['waiting', 'submitting', 'queued', 'running', 'review'].includes(j.status))
-      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt }) =>
-        ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt }));
+      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt, switchToken }) =>
+        ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt,
+          switchToken: status === 'waiting' && !service.state.checkSwitch ? switchToken : undefined }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.3',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.4',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,

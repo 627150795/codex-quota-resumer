@@ -377,7 +377,14 @@ test('an unloaded Desktop turn without an end timestamp is held until it has a r
   assert.equal(r.sends.length,1);
 });
 
-test('follow transfers an automatic job across restart and rechecks local history once', async () => {
+function confirmSwitch(r, job = r.job) {
+  assert.equal(job.status, 'waiting');
+  assert.ok(job.switchToken);
+  r.service.command('confirmSwitch', { owner: r.service.owner, id: job.id, token: job.switchToken });
+  assert.ok(!job.switchToken);
+}
+
+test('follow transfers an automatic job across restart and requires explicit approval', async () => {
   const r = rig();
   r.quota = limits(false);
   await r.tick();
@@ -391,6 +398,8 @@ test('follow transfers an automatic job across restart and rechecks local histor
   r.quota = limits(true);
   await r.tick();
   assert.equal(r.job.owner, r.service.owner);
+  assert.equal(r.sends.length, 0);
+  confirmSwitch(r); await r.tick();
   assert.equal(r.sends[0].input[0].text, continuation);
   r.account = 'test';
   await r.tick();
@@ -409,6 +418,7 @@ for (const previous of ['completed', 'superseded']) {
     if (previous === 'superseded') r.latest.a = turn('manual','completed',null,r.time);
     await r.tick();
     if (previous === 'completed') {
+      confirmSwitch(r); await r.tick();
       r.latest.a = turn('run1','completed',null,r.time);
       await r.tick();
     }
@@ -444,6 +454,7 @@ test('a watched turn hits its limit between account scans', async () => {
   r.onlyLocal = true;
   r.latest.a = turn('initial');
   await r.tick();
+  confirmSwitch(r);
   await r.tick();
   assert.equal(r.sends.length, 1);
 });
@@ -459,6 +470,8 @@ test('manual cross-account booking respects original schedule unless quota inter
     r.quota = limits(true);
     r.quota.rateLimits.primary.resetsAt = 1900;
     await r.tick();
+    assert.equal(r.sends.length, 0);
+    confirmSwitch(r); await r.tick();
     assert.equal(r.sends.length, limited ? 1 : 0);
     await r.tick(200);
     assert.equal(r.sends.length, 1);
@@ -483,6 +496,7 @@ test('no transfer by default, after opt-out, on changed history or an inaccessib
     if (mode === 'off') {
       r.account = 'test';
       await r.tick();
+      confirmSwitch(r); await r.tick();
       assert.equal(r.sends.length, 1);
     }
   }
@@ -602,6 +616,8 @@ test('manual handoff on account switch, lost queue ack and existing desktop mess
     r.timeout = true;
     r.quota = limits(true);
     await r.tick();
+    assert.equal(r.added.length,0);
+    confirmSwitch(r); await r.tick();
     assert.equal(r.job.status,mode === 'already' ? 'queued' : 'review');
     r.restart();
     await r.tick(200);
@@ -710,6 +726,7 @@ test('account change while running carries acknowledgement tracking, not a secon
     r.latest.a.items[0].clientId=r.job.clientId;
     await r.tick();
     assert.equal(r.job.status,'waiting');
+    confirmSwitch(r);
     await r.tick(200);
     assert.equal((queued?r.added:r.sends).length,2);
   }
@@ -722,7 +739,7 @@ test('missing list and read during a running turn preserve observation until the
   r.threads=[];await r.tick();
   r.account='B';r.onlyLocal=true;r.threads=[thread('a')];
   r.latest.a=turn('active','failed','usageLimitExceeded',r.time-1);
-  await r.tick();await r.tick();
+  await r.tick();confirmSwitch(r);await r.tick();
   assert.equal(r.sends.length,1);
 });
 
@@ -795,6 +812,7 @@ test('switching off automatic after handoff leaves a normal manual booking alone
   r.latest.a=turn('work','completed',null,1000);
   await r.tick();pick(r,'reserve');pick(r,'followOn');pick(r,'autoOn');
   r.account='B';await r.tick(); pick(r,'autoOff');
+  confirmSwitch(r);
   await r.tick(200);
   assert.equal(r.sends.length,1);
   assert.equal(r.sends[0].input[0].text,'继续');
@@ -828,7 +846,7 @@ test('a newly enabled automatic watch remembers existing activity on immediate s
   r.latest.a=turn('work','inProgress',null,null);
   await r.tick();pick(r,'followOn');pick(r,'autoOn');
   r.account='B';r.onlyLocal=true;r.latest.a=turn('work','failed','usageLimitExceeded',r.time+1);
-  await r.tick();await r.tick();
+  await r.tick();confirmSwitch(r);await r.tick();
   assert.equal(r.sends.length,1);
 });
 
@@ -869,6 +887,7 @@ test('legacy owner survives an upgrade but cannot be adopted by a second workspa
   assert.notEqual(r.service.owner,owner);
   assert.equal(r.sends.length,0);
   workspace='first';await r.tick();
+  confirmSwitch(r);await r.tick();
   assert.equal(r.sends.length,1);
 });
 
@@ -878,4 +897,45 @@ test('a native message queued during direct resume wins over the automatic reque
   await r.tick();
   assert.equal(r.job.status,'review');
   assert.equal(r.sends.length,0);
+});
+
+test('switch to available quota pauses each job across refresh, restart and a second switch',async()=>{
+  const r=rig();
+  r.threads.push(thread('b')); r.latest.b=turn('other');
+  r.quota=limits(false); await r.tick(); pick(r,'followOn');
+  r.account='B';r.quota=limits(true);
+  await r.tick(); const stale={owner:r.service.owner,id:r.job.id,token:r.job.switchToken};
+  assert.ok(stale.token);assert.equal(r.sends.length,0);
+  r.restart();await r.tick(3600);pick(r,'refresh');await r.tick();
+  assert.equal(r.job.switchToken,stale.token);
+  r.account='C';await r.tick();r.account='B';await r.tick();
+  r.service.command('confirmSwitch',stale);await r.tick();
+  assert.equal(r.sends.length,0);
+  assert.ok(!r.calls.includes('thread/resume'));
+  confirmSwitch(r);await r.tick();await r.tick();
+  assert.equal(r.sends.length,1);
+  assert.ok(r.state.jobs[1].switchToken);
+});
+
+test('switch with unknown quota holds through recovery and manual takeover cancels it',async()=>{
+  const r=rig();r.quota=limits(false);await r.tick();pick(r,'followOn');
+  r.account='B';r.quota=limits(null);await r.tick();
+  r.quota=limits(true);await r.tick(65);
+  assert.ok(r.job.switchToken);assert.equal(r.sends.length,0);
+  r.latest.a=turn('manual','inProgress',null,null);await r.tick();
+  assert.equal(r.job.status,'superseded');assert.equal(r.sends.length,0);
+});
+
+test('a genuinely exhausted destination still resumes on its natural recovery',async()=>{
+  const r=rig();r.quota=limits(false,100);await r.tick();pick(r,'followOn');
+  r.account='B';await r.tick();assert.equal(r.sends.length,0);
+  r.quota=limits(true);await r.tick(65);
+  assert.equal(r.sends.length,1);
+});
+
+test('an upgrade does not grant consent for an inherited waiting job',async()=>{
+  const r=rig();r.quota=limits(false);await r.tick();pick(r,'followOn');
+  r.account='B';await r.tick();delete r.saved.lastOwner;
+  r.restart();r.quota=limits(true);await r.tick();
+  assert.ok(r.job.switchToken);assert.equal(r.sends.length,0);
 });
