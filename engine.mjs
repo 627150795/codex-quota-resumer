@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { basename, isAbsolute } from 'node:path';
+import { basename } from 'node:path';
 
 export const now = () => Math.floor(Date.now() / 1000);
 export const continuation = '请继续完成上次因额度限制而中断的任务。先核对已有修改和执行结果，从未完成处继续，避免重复操作。遵守原任务范围和审批要求，完成后验证结果。';
@@ -63,8 +63,8 @@ const listParams = {
 };
 
 export class Resumer {
-  constructor({ state, save, reader, worker, clock = now, record = () => {}, controls = () => {} }) {
-    Object.assign(this, { state, save, reader, worker, clock, record, controls });
+  constructor({ state, save, reader, clock = now, record = () => {}, controls = () => {} }) {
+    Object.assign(this, { state, save, reader, clock, record, controls });
     this.cache = new Map();
     this.threads = new Map();
     state.autoSince ??= {};
@@ -86,7 +86,6 @@ export class Resumer {
       delete state.paused;
       this.save();
     }
-    this.workers = new Map();
     this.nextQuota = 0;
     this.quitting = false;
     for (const job of state.jobs) {
@@ -109,27 +108,6 @@ export class Resumer {
     const failure = describeFailure(error);
     this.change(job, 'waiting', '续跑失败 · ' + failure, { failure, attempt, notBefore: dueAt, dueAt });
     this.nextQuota = Math.min(this.nextQuota, dueAt);
-  }
-
-  async resume(worker, job) {
-    const threadId = job.threadId;
-    const params = { threadId, excludeTurns: true };
-    try {
-      return await worker.request('thread/resume', params, 90000);
-    } catch (error) {
-      if (error.code === -32600 && error.reason === '原会话已有写入进程') {
-        this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '切换原生队列', detail: describeFailure(error) });
-        return { nativeQueue: true };
-      }
-      // Indexed IDs can lag local rollouts. Never retry permission errors by path.
-      const path = this.threads.get(threadId)?.path;
-      if (error.reason !== '未找到原会话' || !path || !isAbsolute(path) || path.startsWith('\\\\')
-          || !basename(path).endsWith('-' + threadId + '.jsonl') || !waiting(job)
-          || job.owner !== this.owner || this.quitting) throw error;
-      this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '重新定位',
-        detail: describeFailure(error) + '，使用 Codex 返回的本地路径复查' });
-      return worker.request('thread/resume', { ...params, path }, 90000);
-    }
   }
 
   get nextRetry() {
@@ -325,11 +303,11 @@ export class Resumer {
           }
           return;
         }
-        this.change(job, 'superseded', '会话已有后续操作，停止接管');
+        this.change(job, 'superseded', '会话有其他后续操作，请在 Codex 核对原生队列');
       }
       if (waiting(job)) {
         if (job.sourceId === turn.id && unresolved(turn)) return;
-        if (job.previousId === turn.id) return; // Worker event arrived before the history write.
+        if (job.previousId === turn.id) return; // The new source may appear after the previous one in history.
         if (!matchesSource(job, turn)) {
           this.change(job, 'superseded', '原会话已更新，无需续跑');
         }
@@ -378,13 +356,6 @@ export class Resumer {
     } else {
       this.change(job, 'review', '执行失败，请打开原会话检查', { final: true });
     }
-  }
-
-  event(method, params) {
-    const job = this.state.jobs.find(j => j.threadId === params?.threadId && tracking(j));
-    if (!job) return;
-    if (method === 'turn/completed' && params.turn?.id && params.turn.id === job.resultId) this.result(job, params.turn);
-    if (method === 'approval') this.change(job, 'review', '需要你在原会话中处理审批或补充信息', { final: true });
   }
 
   async scan() {
@@ -484,15 +455,6 @@ export class Resumer {
       if (!pending.has(thread.id) && !watched[thread.id] && cached?.status !== 'inProgress'
           && cached?.key === stamp.key && cached.until > this.clock()) continue;
       try {
-        const live = this.workers.get(thread.id);
-        if (live) {
-          const { thread: current } = await live.request('thread/read', { threadId: thread.id });
-          if (current.status?.type === 'active') continue;
-          // The worker is idle. A missing ack still needs reconciliation,
-          // but keeping the worker alive would retain the entire session.
-          live.close();
-          this.workers.delete(thread.id);
-        }
         const turn = await this.latest(thread.id);
         if (!turn?.id && (pending.has(thread.id) || watched[thread.id])) {
           skipped.add(thread.id);
@@ -509,7 +471,18 @@ export class Resumer {
           continue;
         }
         if (localOnly.has(thread.id) && !this.state.follow) continue;
-        this.observe(thread, turn, !localOnly.has(thread.id) || !!linked[thread.id] || prior?.turnId === turn?.id);
+        const queued = this.jobs.find(j => j.threadId === thread.id && j.status === 'queued'
+          && j.clientId && (turn?.id !== j.sourceId || this.clock() - j.sentAt > 120)
+          && !turn?.items?.some(i => i.clientId === j.clientId));
+        let stillQueued = false;
+        if (queued) {
+          const { data } = await this.reader.request('thread/queue/list', { threadId: thread.id, limit: 100 });
+          stillQueued = data.some(item => item.clientUserMessageId === queued.clientId);
+          if (stillQueued && turn?.id !== queued.sourceId) {
+            this.change(queued, 'queued', '会话已有新轮次，请在 Codex 核对已排队的指令');
+          }
+        }
+        if (!stillQueued) this.observe(thread, turn, !localOnly.has(thread.id) || !!linked[thread.id] || prior?.turnId === turn?.id);
         const recent = Math.max(thread.updatedAt, stamp.mtime) > this.clock() - 3600;
         this.cache.set(thread.id, {
           key: stamp.key, until: this.clock() + (recent ? 90 : 3600),
@@ -568,8 +541,8 @@ export class Resumer {
     return listed;
   }
 
-  async queueClear(worker, job, clientId, ready) {
-    const pending = await worker.request('thread/queue/list', { threadId: job.threadId, limit: 100 });
+  async queueClear(job, clientId, ready) {
+    const pending = await this.reader.request('thread/queue/list', { threadId: job.threadId, limit: 100 });
     if (!ready()) return false;
     if (pending.data.some(item => item.clientUserMessageId === clientId)) {
       this.change(job, 'queued', 'Codex 已有这条指令，等待原进程接收', { sentAt: this.clock(), clientId });
@@ -588,81 +561,52 @@ export class Resumer {
       ? job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
-    const worker = this.worker();
-    let nativeQueue = false;
+    const clientId = 'resumer-v2-' + job.sourceId;
+    if (!await this.queueClear(job, clientId, ready)) return;
+    if (!await this.readQuota() || await this.account() !== job.owner) return;
+    if (job.manual && !job.sawLimit && !job.origin) {
+      const window = this.quota[job.window];
+      if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
+    }
+    const { data } = await this.reader.request('thread/list', { ...listParams, currentAccountOnly: !job.origin, includedThreadIds: [threadId] });
+    const current = data.find(t => t.id === threadId);
+    if (!current) throw Object.assign(new Error(), { stage: 'thread/list', code: 'ENOSESSION', reason: '无法核对原会话' });
+    if (!interactive(current) || busy(current)) return;
+    if (!await this.queueClear(job, clientId, ready)) return;
+    if (await this.account() !== job.owner || !ready()) return;
+    const last = await this.latest(threadId);
+    this.controls();
+    if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
+
+    // Persist intent before sending. Only the Codex process hosting the thread executes it.
+    this.change(job, 'submitting', '正在提交到 Codex 原生队列', { sentAt: this.clock(), clientId });
+    let response;
     try {
-      if (await this.account(worker) !== job.owner) {
-        this.reconnectAt = this.nextQuota = 0;
-        return;
-      }
-      const clientId = 'resumer-v2-' + job.sourceId;
-      if (!await this.queueClear(worker, job, clientId, ready)) return;
-      this.record({ at: this.clock(), threadId, sourceId: job.sourceId, status: '准备恢复', attempt: (job.attempt || 0) + 1 });
-      const resumed = await this.resume(worker, job);
-      const { thread } = resumed;
-      nativeQueue = !!resumed.nativeQueue;
-      if (!nativeQueue && thread?.id !== threadId) throw Object.assign(new Error(), { stage: 'thread/resume', code: 'EPROTO' });
-      if (!ready()) return;
-      if (!nativeQueue && busy(thread)) {
-        this.change(job, 'waiting', '原会话仍在运行，等待空闲', { failure: null });
-        return;
-      }
-      // Re-check independently of the worker's in-memory copy, as Desktop may
-      // have started another turn while we were waiting or resuming.
-      if (!await this.readQuota() || await this.account() !== job.owner) return;
-      if (job.manual && !job.sawLimit && !job.origin) {
-        const window = this.quota[job.window];
-        if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
-      }
-      const { data } = await this.reader.request('thread/list', { ...listParams, currentAccountOnly: !job.origin, includedThreadIds: [threadId] });
-      const current = data.find(t => t.id === threadId);
-      if (!current) throw Object.assign(new Error(), { stage: 'thread/list', code: 'ENOSESSION', reason: '无法核对原会话' });
-      if (!interactive(current) || busy(current)) return;
-      if (!await this.queueClear(worker, job, clientId, ready)) return;
-      if (await this.account(worker) !== job.owner || !ready()) return;
-      const last = await this.latest(threadId);
-      this.controls();
-      if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
-      // Persist intent BEFORE writing to the pipe. A missing ack is ambiguous.
-      this.change(job, 'submitting', '正在发送续跑指令', { sentAt: this.clock(), clientId });
-      let response;
-      try {
-        response = await worker.request(nativeQueue ? 'thread/queue/add' : 'turn/start', {
-          threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: job.manual ? '继续' : continuation }],
-        });
-      } catch (error) {
-        if (job.status === 'submitting') this.change(job, 'review', describeFailure(error) + '，未确认送达，不重复发送');
-        return;
-      }
+      response = await this.reader.request('thread/queue/add', {
+        threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: job.manual ? '继续' : continuation }],
+      });
+    } catch (error) {
       if (job.status !== 'submitting') return;
-      if (nativeQueue) {
-        if (response?.queuedSubmission?.id && response.queuedSubmission.clientUserMessageId === clientId) {
-          this.change(job, 'queued', '已交给 Codex，等待原进程开始续跑');
-        } else {
-          this.change(job, 'review', '未确认原生队列回执，不重复发送');
-        }
-        return;
+      if ([-32601, -32602].includes(error.code)) {
+        job.sentAt = null;
+        job.clientId = null;
+        this.retry(job, { stage: 'thread/queue/add', code: error.code, reason: '当前 Codex 不支持此队列接口，请更新 Codex' });
+      } else {
+        this.change(job, 'review', describeFailure(error) + '，未确认送达，不重复发送');
       }
-      if (!response?.turn?.id) {
-        this.change(job, 'review', '未返回轮次编号，等待核对');
-        return;
-      }
-      this.result(job, response.turn);
-    } finally {
-      if (!tracking(job) || nativeQueue) worker.close();
-      else this.workers.set(job.threadId, worker);
+      return;
+    }
+    if (job.status !== 'submitting') return;
+    if (response?.queuedSubmission?.id && response.queuedSubmission.clientUserMessageId === clientId) {
+      this.change(job, 'queued', '已提交到 Codex，等待原会话执行');
+    } else {
+      this.change(job, 'review', '未确认原生队列回执，不重复发送');
     }
   }
 
   async tick() {
     const listed = await this.scan();
     this.controls();
-    for (const [threadId, worker] of this.workers) {
-      if (!this.state.jobs.some(j => j.threadId === threadId && tracking(j))) {
-        worker.close();
-        this.workers.delete(threadId);
-      }
-    }
     if (this.clock() >= this.nextQuota) await this.readQuota();
     if (this.quitting || !this.quota?.allowed) return;
     const due = this.jobs.filter(j => waiting(j) && !j.switchToken && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)

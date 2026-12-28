@@ -320,7 +320,7 @@ function Sync-Dashboard {
                 Send-Notice "续跑失败 · $($job.failure)。$(Format-Moment $job.dueAt) 复查，点击查看日志入口。" 'Warning'
             } elseif ($job.status -eq 'review') {
                 Send-Notice "续跑待核对 · $($job.detail)" 'Warning'
-            } elseif ($previous -and $job.status -in 'completed','running') {
+            } elseif ($previous -and $job.status -in 'queued','running') {
                 Send-Notice "任务$($labels[$job.status])。点击查看续跑面板。"
             }
         }
@@ -348,7 +348,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.0.4'
+    $window.Title = 'Codex 续跑助手 2.0.6'
     $window.Content = $panel
     $window.Width = 816
     $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)
@@ -372,10 +372,6 @@ try {
     $menu.Items.Add('打开续跑面板').Add_Click({ Show-Panel })
     $ui.RetryLog.Add_Click({ Open-RetryLog })
     $menu.Items.Add('退出自动续跑').Add_Click({
-        if ($data.jobs.status -contains 'running' -or $data.jobs.status -contains 'submitting') {
-            $choice = [Windows.MessageBox]::Show('仍有任务正在续跑。退出面板后，后台将等待当前续跑结束再退出。继续吗？',$window.Title,'YesNo','Warning')
-            if ($choice -ne 'Yes') { return }
-        }
         if ((-not $data.pid -and -not $worker) -or (Write-Command 'quit')) {
             $timer.Stop()
             [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()

@@ -31,29 +31,35 @@ function rig(all = true) {
         const i = Number(p.cursor || 0);
         return { data: data.slice(i, i + 1), nextCursor: i + 1 < data.length ? String(i + 1) : null };
       }
-      if (method === 'thread/turns/list') return { data: [r.latest[p.threadId]] };
-      if (method === 'thread/queue/list') return { data: r.pending || [] };
-      if (method === 'account/rateLimits/read') {
-        if (r.quota instanceof Error) throw r.quota;
-        return r.quota;
+      if (method === 'thread/turns/list') {
+        const latest = r.latest[p.threadId];
+        const delivered = /^run[0-9]+$/.test(latest?.id) && r.sends[Number(latest.id.slice(3)) - 1];
+        const message = latest?.items[0];
+        if (delivered?.threadId === p.threadId && message && !message.clientId) {
+          message.clientId = delivered.clientUserMessageId;
+        }
+        return { data: [latest] };
       }
-      if (method === 'thread/read') return { thread: { status: { type: r.live || 'idle' } } };
-      if (method === 'thread/resume') {
+      if (method === 'thread/queue/list') {
         r.beforeSend?.(p.threadId);
-        return { thread: thread(p.threadId) };
+        return { data: r.pending || [] };
       }
-      if (method === 'turn/start') {
+      if (method === 'thread/queue/add') {
         assert.equal(r.saved.jobs.find(j => j.clientId === p.clientUserMessageId).status, 'submitting');
         r.sends.push(p);
         if (r.timeout) throw new Error('lost ACK');
-        return { turn: { id: 'run' + r.sends.length, status: 'inProgress' } };
+        return { queuedSubmission: { id: 'queued-' + r.sends.length, clientUserMessageId: p.clientUserMessageId } };
+      }
+      if (method === 'account/rateLimits/read') {
+        if (r.quota instanceof Error) throw r.quota;
+        return r.quota;
       }
       throw new Error(method);
     },
     close() {},
     restart() {
       r.state = structuredClone(r.saved || r.state);
-      r.service = new Resumer({ reader: r, worker: () => r, clock: () => r.time, state: r.state,
+      r.service = new Resumer({ reader: r, clock: () => r.time, state: r.state,
         save: () => { r.saved = structuredClone(r.state); } });
     },
     async tick(n = 20) {
@@ -125,19 +131,6 @@ test('completed turn without a visible client id never triggers retry after rest
   assert.equal(r.sends.length, 1);
 });
 
-test('live worker outranks stale interrupted history, only matching completion counts', async () => {
-  const r = rig();
-  await r.tick(); await r.tick();
-  r.live = 'active';
-  r.latest.a = turn('run1','interrupted',null);
-  await r.tick(3600);
-  r.service.event('turn/completed', {threadId:'a', turn:turn('other','completed')});
-  assert.equal(r.job.status, 'running');
-  r.service.event('turn/completed', {threadId:'a', turn:turn('run1','completed')});
-  assert.equal(r.job.status, 'completed');
-  assert.equal(r.sends.length, 1);
-});
-
 test('visible message is not success; non-quota failure requires attention', async () => {
   const r = rig();
   await r.tick(); await r.tick();
@@ -198,8 +191,6 @@ test('pause and cancellation persist; a later failure while offline is discovere
 test('another quota failure schedules a new attempt only after a fresh delay and recheck', async () => {
   const r = rig();
   await r.tick(); await r.tick();
-  r.service.event('turn/completed', {threadId:'a',turn:turn('run1')});
-  await r.tick();
   r.latest.a = turn('run1');
   await r.tick();
   assert.equal(r.sends.length, 1);
@@ -209,7 +200,7 @@ test('another quota failure schedules a new attempt only after a fresh delay and
   assert.equal(r.state.jobs.length, 1);
 });
 
-test('approval, account change or cancellation mid-flight never authorizes work', async () => {
+test('pause, account change or cancellation mid-flight never authorizes work', async () => {
   for (const action of ['autoOff','cancel','account']) {
     const r = rig();
     await r.tick();
@@ -220,12 +211,7 @@ test('approval, account change or cancellation mid-flight never authorizes work'
     await r.tick();
     assert.equal(r.sends.length, 0);
   }
-  const r = rig();
-  await r.tick(); await r.tick();
-  r.service.event('approval', {threadId:'a'});
-  await r.tick();
-  assert.equal(r.job.status, 'review');
-  assert.equal(r.sends.length, 1);
+
 });
 
 function pick(r, action, threadId = 'a') {
@@ -521,11 +507,11 @@ test('pre-send retry survives restart, backs off, logs the stage and never recor
   const r = rig(), events = [];
   await r.tick();
   r.service.record = e => events.push(e);
-  r.beforeSend = () => { throw Object.assign(new Error('private text'), { stage: 'thread/resume', code: 'ETIMEDOUT' }); };
+  r.beforeSend = () => { throw Object.assign(new Error('private text'), { stage: 'thread/queue/list', code: 'ETIMEDOUT' }); };
   await r.tick();
   assert.equal(r.job.dueAt, r.time + 10);
   assert.equal(r.service.nextRetry, r.job.dueAt);
-  assert.match(r.job.failure, /thread\/resume.*ETIMEDOUT/);
+  assert.match(r.job.failure, /thread\/queue\/list.*ETIMEDOUT/);
   assert.equal(events.at(-1).attempt, 1);
   assert.doesNotMatch(JSON.stringify(events), /private text/);
   r.restart();
@@ -550,30 +536,10 @@ test('manual takeover between retries supersedes the source instead of sending',
   assert.equal(r.sends.length, 0);
 });
 
-test('only a missing indexed rollout retries by matching local path, never a denied account', async () => {
-  for (const reason of ['未找到原会话','当前账号无权恢复会话']) {
-    const r = rig();
-    r.threads[0].path = '/local/rollout-2026-a.jsonl';
-    const original = r.request;
-    r.request = async (method, params) => {
-      if (method === 'thread/resume' && !params.path) {
-        throw Object.assign(new Error(), { stage: method, reason, code: -32600 });
-      }
-      if (method === 'thread/resume') assert.equal(params.path,r.threads[0].path);
-      return original(method,params);
-    };
-    await r.tick(); await r.tick();
-    assert.equal(r.sends.length, reason === '未找到原会话' ? 1 : 0);
-  }
-});
-
 function desktopWriter(r, pending = []) {
   const request = r.request;
   r.added = [];
   r.request = async (method, params) => {
-    if (method === 'thread/resume') {
-      throw Object.assign(new Error(), { code: -32600, stage: method, reason: '原会话已有写入进程' });
-    }
     if (method === 'thread/queue/list') return { data: pending };
     if (method === 'thread/queue/add') {
       assert.equal(r.saved.jobs[0].status, 'submitting');
@@ -689,7 +655,7 @@ test('ignoring a lost acknowledgement cannot enable a new booking for that same 
   assert.equal(r.service.threadRows()[0].canReserve,false);
 });
 
-test('direct resume also protects a message already in the native queue', async () => {
+test('submission also protects a message already in the native queue', async () => {
   const r=rig();
   r.pending=[{clientUserMessageId:'user'}];
   await r.tick(); await r.tick();
@@ -721,7 +687,7 @@ test('account change while running carries acknowledgement tracking, not a secon
     r.account='B';r.onlyLocal=true;
     await r.tick();
     assert.equal(r.service.jobs.length,1);
-    assert.equal(r.job.status,queued?'queued':'running');
+    assert.equal(r.job.status,'queued');
     r.latest.a=turn('run1','failed','usageLimitExceeded',r.time);
     r.latest.a.items[0].clientId=r.job.clientId;
     await r.tick();
@@ -891,9 +857,10 @@ test('legacy owner survives an upgrade but cannot be adopted by a second workspa
   assert.equal(r.sends.length,1);
 });
 
-test('a native message queued during direct resume wins over the automatic request',async()=>{
+test('a native message queued during final preflight wins over the automatic request',async()=>{
   const r=rig();await r.tick();
-  r.beforeSend=()=> {r.pending=[{clientUserMessageId:'user-continued'}]};
+  let reads = 0;
+  r.beforeSend=()=> { if (++reads === 2) r.pending=[{clientUserMessageId:'user-continued'}]; };
   await r.tick();
   assert.equal(r.job.status,'review');
   assert.equal(r.sends.length,0);
@@ -938,4 +905,27 @@ test('an upgrade does not grant consent for an inherited waiting job',async()=>{
   r.account='B';await r.tick();delete r.saved.lastOwner;
   r.restart();r.quota=limits(true);await r.tick();
   assert.ok(r.job.switchToken);assert.equal(r.sends.length,0);
+});
+test('an unloaded session queues once without loading, starting, or interrupting a turn', async () => {
+  const r = rig();
+  await r.tick(); await r.tick();
+  r.pending = [{ clientUserMessageId: r.sends[0].clientUserMessageId }];
+  await r.tick(600);
+  assert.equal(r.job.status, 'queued');
+  assert.equal(r.sends.length, 1);
+  assert.ok(!r.calls.some(method => ['thread/resume', 'turn/start', 'thread/queue/start', 'turn/interrupt'].includes(method)));
+});
+
+test('unsupported native queue keeps the task for retry and never runs it locally', async () => {
+  const r = rig();
+  const request = r.request;
+  r.request = (method, params) => {
+    if (method === 'thread/queue/add') throw Object.assign(new Error(), { stage: method, code: -32601 });
+    return request(method, params);
+  };
+  await r.tick(); await r.tick();
+  assert.equal(r.job.status, 'waiting');
+  assert.match(r.job.failure, /请更新 Codex/);
+  assert.equal(r.sends.length, 0);
+  assert.ok(!r.calls.includes('thread/resume'));
 });

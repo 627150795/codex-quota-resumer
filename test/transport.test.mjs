@@ -4,6 +4,16 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { CodexClient } from '../transport.mjs';
 
+test('the transport refuses writer RPCs before launching Codex', async () => {
+  let launches = 0;
+  const client = new CodexClient({ launch: () => { launches++; } });
+  for (const method of ['thread/resume', 'thread/start', 'thread/fork', 'turn/start',
+    'turn/steer', 'turn/interrupt', 'thread/queue/start']) {
+    await assert.rejects(client.request(method, { threadId: 'demo' }), { code: 'EMETHOD' });
+  }
+  assert.equal(launches, 0);
+});
+
 // No CLI, account or real threads. Exercise the actual byte-stream framing.
 function fakeServer({ initialize = true } = {}) {
   const app = new EventEmitter();
@@ -26,11 +36,11 @@ test('concurrent calls share one handshake, match out-of-order responses and dec
   const events = [];
   const client = new CodexClient({ launch: () => app, onEvent: (...args) => events.push(args) });
   t.after(() => client.close());
-  const sent = once(app, 'second');
-  const first = client.request('first');
-  const second = client.request('second');
+  const sent = once(app, 'thread/queue/list');
+  const first = client.request('thread/list');
+  const second = client.request('thread/queue/list');
   await sent;
-  assert.deepEqual(app.sent.map(m => m.method), ['initialize', 'initialized', 'first', 'second']);
+  assert.deepEqual(app.sent.map(m => m.method), ['initialize', 'initialized', 'thread/list', 'thread/queue/list']);
   assert.equal(app.sent[0].params.capabilities.experimentalApi, true);
   const bytes = Buffer.from('{"method":"turn/completed","params":{"title":"你好！"}}\r\n');
   for (const byte of bytes) app.stdout.write(Buffer.from([byte]));
@@ -48,8 +58,8 @@ test('server requests with matching ids cannot resolve a client call or grant ap
     onRequest: (method, params) => { requests.push([method, params]); return { decision: 'accept' }; },
   });
   t.after(() => client.close());
-  const sent = once(app, 'turn/start');
-  const result = client.request('turn/start');
+  const sent = once(app, 'thread/queue/add');
+  const result = client.request('thread/queue/add');
   const [{ id }] = await sent;
   const params = { threadId: 'demo' };
   for (const method of ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval',
@@ -68,18 +78,18 @@ test('server requests with matching ids cannot resolve a client call or grant ap
   assert.equal(await result, 'started');
 });
 
-test('timeout never replays turn/start or mistakes a late response for a new request', async t => {
+test('timeout never replays thread/queue/add or mistakes a late response for a new request', async t => {
   const app = fakeServer();
   const client = new CodexClient({ launch: () => app });
   t.after(() => client.close());
-  await assert.rejects(client.request('turn/start', {}, 25), { code: 'ETIMEDOUT' });
+  await assert.rejects(client.request('thread/queue/add', {}, 25), { code: 'ETIMEDOUT' });
   const sent = once(app, 'thread/read');
   const result = client.request('thread/read');
   const [{ id }] = await sent;
   app.send({ id: app.sent[2].id, result: 'late' });
   app.send({ id, result: 'current' });
   assert.equal(await result, 'current');
-  assert.equal(app.sent.filter(m => m.method === 'turn/start').length, 1);
+  assert.equal(app.sent.filter(m => m.method === 'thread/queue/add').length, 1);
 });
 
 test('process exit rejects in-flight calls; only the next explicit call reconnects', async t => {
@@ -87,8 +97,8 @@ test('process exit rejects in-flight calls; only the next explicit call reconnec
   let launches = 0;
   const client = new CodexClient({ launch: () => apps[launches++] });
   t.after(() => client.close());
-  const sent = once(apps[0], 'turn/start');
-  const pending = client.request('turn/start');
+  const sent = once(apps[0], 'thread/queue/add');
+  const pending = client.request('thread/queue/add');
   await sent;
   apps[0].emit('close', 1);
   await assert.rejects(pending, { code: 'EPIPE' });
@@ -105,7 +115,7 @@ test('failed initialization is recoverable, close rejects pending calls and prev
   const apps = [fakeServer({ initialize: false }), fakeServer()];
   let launches = 0;
   const client = new CodexClient({ launch: () => apps[launches++] });
-  await assert.rejects(client.request('turn/start', {}, 25), { code: 'ETIMEDOUT' });
+  await assert.rejects(client.request('thread/queue/add', {}, 25), { code: 'ETIMEDOUT' });
   assert.ok(apps[0].killed);
   assert.deepEqual(apps[0].sent.map(m => m.method), ['initialize']);
   const next = once(apps[1], 'thread/read');
@@ -138,10 +148,10 @@ test('classify missing rollout without exposing paths or server text', async t =
   const app = fakeServer();
   const client = new CodexClient({ launch: () => app });
   t.after(() => client.close());
-  const sent = once(app, 'thread/resume');
-  const read = client.request('thread/resume', {});
+  const sent = once(app, 'thread/read');
+  const read = client.request('thread/read', {});
   const [{ id }] = await sent;
   app.send({ id, error: { code: -32600, message: 'no rollout found for thread id secret' } });
-  await assert.rejects(read, e => e.stage === 'thread/resume' && e.reason === '未找到原会话'
+  await assert.rejects(read, e => e.stage === 'thread/read' && e.reason === '未找到原会话'
     && !e.stack.includes('secret') && !JSON.stringify(e).includes('secret'));
 });

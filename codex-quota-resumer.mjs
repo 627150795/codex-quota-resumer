@@ -20,12 +20,7 @@ if (values.check) {
 } else {
   const dir = resolve(values['data-dir'] || join(process.env.LOCALAPPDATA, 'CodexQuotaResumer', 'v2'));
   const store = openStore(dir);
-  const service = new Resumer({
-    ...store, reader, controls, worker: () => new CodexClient({
-      onEvent: (method, params) => service.event(method, params),
-      onRequest: (_, params) => service.event('approval', params),
-    }),
-  });
+  const service = new Resumer({ ...store, reader, controls });
 
   let nextScan = 0;
   let failures = 0;
@@ -37,10 +32,10 @@ if (values.check) {
         ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt,
           switchToken: status === 'waiting' && !service.state.checkSwitch ? switchToken : undefined }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.4',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.6',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
-        notice: service.quitting ? '正在退出，等待当前续跑结束' : service.notice,
+        notice: service.quitting ? '正在退出续跑助手' : service.notice,
         quota: service.quota, jobs: jobs.reverse() });
     } catch (error) {
       if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
@@ -62,7 +57,7 @@ if (values.check) {
   process.once('SIGTERM', quit);
   publish();
   try {
-    while (!service.quitting || service.workers.size) {
+    while (!service.quitting) {
       if (nextScan > now()) {
         await sleep(500);
         continue;
@@ -88,7 +83,6 @@ if (values.check) {
   } finally {
     clearInterval(heartbeat);
     clearInterval(control);
-    for (const worker of service.workers.values()) worker.close();
     reader.close();
     store.close();
   }

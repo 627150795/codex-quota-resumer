@@ -3,6 +3,13 @@ import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
+// Keep the assistant's RPCs limited to reads and enqueueing. In particular,
+// loading a thread or starting a turn would make this process its writer.
+const allowedMethods = new Set([
+  'account/read', 'account/rateLimits/read', 'thread/list', 'thread/read',
+  'thread/loaded/list', 'thread/turns/list', 'thread/queue/list', 'thread/queue/add',
+]);
+
 function failure(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -41,6 +48,7 @@ export class CodexClient {
 
   async request(method, params, timeoutMs = 45000) {
     if (this.#closed) throw failure('ECLOSED', '客户端已关闭');
+    if (!allowedMethods.has(method)) throw failure('EMETHOD', '续跑助手只允许读取状态或提交队列');
     let stage = 'initialize';
     try {
       const session = this.#session ?? this.#connect(timeoutMs);
@@ -152,7 +160,7 @@ export class CodexClient {
 
     const session = this.#session = { stop, call };
     session.ready = call('initialize', {
-      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.0.4' },
+      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.0.6' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, timeoutMs).then(() => send({ method: 'initialized' })).catch(error => {
       stop(error);
