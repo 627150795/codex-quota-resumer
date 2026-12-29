@@ -7,11 +7,26 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex 续跑助手")]
 [assembly: AssemblyProduct("Codex Quota Resumer")]
-[assembly: AssemblyVersion("2.0.6.0")]
-[assembly: AssemblyFileVersion("2.0.6.0")]
+[assembly: AssemblyVersion("2.0.7.0")]
+[assembly: AssemblyFileVersion("2.0.7.0")]
 
 internal static class Launcher
 {
+    static void CreateDesktopShortcut(string desktop, string exe)
+    {
+        if (!Directory.Exists(desktop)) return;
+        var path = Path.Combine(desktop, "Codex 续跑助手 V2.lnk");
+        if (File.Exists(path)) return;
+
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        dynamic shortcut = shell.CreateShortcut(path);
+        shortcut.TargetPath = exe;
+        shortcut.WorkingDirectory = Path.GetDirectoryName(exe);
+        shortcut.IconLocation = exe + ",0";
+        shortcut.Description = "打开 Codex 续跑助手 V2";
+        shortcut.Save();
+    }
+
     // Publish a complete directory in one rename, even on concurrent first use.
     static string Unpack()
     {
@@ -45,6 +60,19 @@ internal static class Launcher
         try
         {
             var app = Unpack();
+            if (args.Length == 0)
+            {
+                try
+                {
+                    CreateDesktopShortcut(
+                        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                        Assembly.GetExecutingAssembly().Location);
+                }
+                catch (Exception)
+                {
+                    MessageBox.Show("无法创建桌面快捷方式。仍可从 EXE 或托盘打开面板。", "Codex 续跑助手");
+                }
+            }
             var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
             var start = new ProcessStartInfo {
                 FileName = shell,

@@ -32,7 +32,7 @@ if (values.check) {
         ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt,
           switchToken: status === 'waiting' && !service.state.checkSwitch ? switchToken : undefined }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.6',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.7',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出续跑助手' : service.notice,
