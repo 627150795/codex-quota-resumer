@@ -21,6 +21,7 @@
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#489EFF"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#092E6C"/><Setter TargetName="Box" Property="BorderThickness" Value="2"/></Trigger>
               <Trigger Property="IsPressed" Value="True"><Setter TargetName="Box" Property="Opacity" Value="0.65"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Box" Property="Opacity" Value="0.5"/></Trigger>
             </ControlTemplate.Triggers>
@@ -40,7 +41,7 @@
       <Setter Property="Foreground" Value="#566C87"/>
     </Style>
     <DataTemplate x:Key="WindowUsage">
-      <StackPanel Margin="20,14,20,15">
+      <StackPanel Margin="20,10,20,11">
         <DockPanel>
           <TextBlock Text="{Binding Label}" FontWeight="SemiBold" VerticalAlignment="Center"/>
           <TextBlock Text="{Binding Value}" Foreground="{Binding Color}" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Right"/>
@@ -66,27 +67,51 @@
             <TextBlock Text="{Binding Label}" Foreground="{Binding Color}" FontSize="13" FontWeight="SemiBold"/>
           </Border>
           <StackPanel Grid.Column="1" Margin="0,0,10,0">
-            <TextBlock Text="{Binding Title}" ToolTip="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+            <DockPanel>
+              <TextBlock Text="{Binding Sequence}" Foreground="#1758C4" FontWeight="SemiBold"/>
+              <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis">
+                <TextBlock.ToolTip><TextBlock MaxWidth="480" MaxHeight="300" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Text="{Binding Full}"/></TextBlock.ToolTip>
+              </TextBlock>
+            </DockPanel>
             <TextBlock Text="{Binding Detail}" ToolTip="{Binding Detail}" Style="{StaticResource Muted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
           </StackPanel>
           <StackPanel Grid.Column="2" Orientation="Horizontal">
             <Button Content="打开会话" Tag="open" Style="{StaticResource Link}"/>
             <Button Content="确认续跑" Tag="confirmSwitch" Visibility="{Binding Confirm}" IsEnabled="{Binding CanConfirm}" FontSize="13" Height="30" Padding="10,0" Background="#EAF2FF" Foreground="#155ABB" BorderBrush="#CFE2FF"/>
-            <Button Content="加入队列" Tag="reserve" Visibility="{Binding Reserve}" FontSize="13" Height="30" Padding="10,0" Margin="6,0,0,0" Background="#EAF2FF" Foreground="#155ABB" BorderBrush="#CFE2FF"/>
+            <Button Content="{Binding ReserveLabel}" Tag="reserve" Visibility="{Binding Reserve}" FontSize="13" Height="30" Padding="10,0" Margin="6,0,0,0" Background="#E4F6F1" Foreground="#006958" BorderBrush="#BFE6DB"/>
             <Button Content="{Binding Dismiss}" Tag="cancel" Visibility="{Binding Cancel}" Style="{StaticResource Link}" Foreground="#AF422D"/>
           </StackPanel>
         </Grid>
       </Border>
     </DataTemplate>
+    <DataTemplate x:Key="Editor">
+      <StackPanel Margin="0,0,10,14">
+        <DockPanel Margin="0,0,0,5">
+          <Button DockPanel.Dock="Right" Content="移除" Foreground="#A33D2A" Style="{StaticResource Link}"/>
+          <TextBlock VerticalAlignment="Center" FontWeight="SemiBold"/>
+          <TextBlock VerticalAlignment="Center" HorizontalAlignment="Right" Style="{StaticResource Muted}" Margin="0,0,10,0"/>
+        </DockPanel>
+        <Border CornerRadius="8" BorderThickness="1" Background="White">
+          <Border.Style>
+            <Style TargetType="Border">
+              <Setter Property="BorderBrush" Value="#BFCDDD"/>
+              <Style.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#185ED6"/></Trigger></Style.Triggers>
+            </Style>
+          </Border.Style>
+          <TextBox AcceptsReturn="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"
+                   Background="Transparent" BorderThickness="0" Height="100" Padding="11,8" FontSize="15"/>
+        </Border>
+      </StackPanel>
+    </DataTemplate>
   </Grid.Resources>
-  <Grid Margin="24,20,24,14">
+  <Grid x:Name="Home" Margin="24,18,24,12">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*" MinHeight="85"/>
+      <RowDefinition Height="*" MinHeight="48"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
     <DockPanel>
@@ -114,10 +139,10 @@
 
       </StackPanel>
     </DockPanel>
-    <Border x:Name="Banner" Grid.Row="1" Margin="0,14,0,0" CornerRadius="8" Background="#FFF1D9" Padding="13,9" Visibility="Collapsed">
-      <TextBlock x:Name="Alert" Foreground="#8D4600" TextWrapping="Wrap" FontSize="13" MaxHeight="58" TextTrimming="CharacterEllipsis"/>
+    <Border x:Name="Banner" Grid.Row="1" Margin="0,8,0,0" CornerRadius="8" Background="#FFF1D9" Padding="13,9" Visibility="Collapsed">
+      <TextBlock x:Name="Alert" Foreground="#8D4600" TextWrapping="Wrap" FontSize="13" MaxHeight="36" TextTrimming="CharacterEllipsis"/>
     </Border>
-    <Border Grid.Row="2" CornerRadius="12" Background="White" BorderBrush="#DCE5F1" BorderThickness="1" Margin="0,18,0,18">
+    <Border Grid.Row="2" CornerRadius="12" Background="White" BorderBrush="#DCE5F1" BorderThickness="1" Margin="0,14,0,14">
       <Grid>
         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
         <ContentControl x:Name="Primary" ContentTemplate="{StaticResource WindowUsage}"/>
@@ -125,13 +150,13 @@
         <ContentControl Grid.Column="1" x:Name="Secondary" ContentTemplate="{StaticResource WindowUsage}"/>
       </Grid>
     </Border>
-    <DockPanel Grid.Row="3" Margin="0,0,0,12">
+    <DockPanel Grid.Row="3" Margin="0,0,0,8">
       <Button x:Name="Auto" Content="全自动" MinWidth="104" Margin="0,0,6,0" FontWeight="SemiBold"/>
       <Button x:Name="Manual" Content="手动预约" MinWidth="104" FontWeight="SemiBold"/>
       <TextBlock x:Name="Hint" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource Muted}"/>
     </DockPanel>
     <StackPanel Grid.Row="4">
-      <Border Background="#E7F0FF" CornerRadius="10" Padding="14,10" Margin="0,0,0,12">
+      <Border x:Name="ModeCard" Background="#E7F0FF" CornerRadius="10" Padding="14,10" Margin="0,0,0,8">
         <DockPanel>
           <Button x:Name="ToggleAuto" DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="White" Background="#185ED6" BorderBrush="#185ED6" Margin="12,0,0,0"/>
           <StackPanel>
@@ -142,7 +167,7 @@
       </Border>
       <StackPanel x:Name="Pending">
         <TextBlock x:Name="QueueTitle" FontWeight="SemiBold" Margin="1,0,0,7"/>
-        <Border CornerRadius="10" BorderBrush="#DCE5F1" BorderThickness="1" Background="#FFFFFF" Margin="0,0,0,14">
+        <Border CornerRadius="10" BorderBrush="#DCE5F1" BorderThickness="1" Background="#FFFFFF" Margin="0,0,0,9">
           <ScrollViewer x:Name="QueuedScroll" MaxHeight="124" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="1,2">
             <ItemsControl x:Name="Jobs" ItemTemplate="{StaticResource Task}"/>
           </ScrollViewer>
@@ -153,7 +178,7 @@
         <Border CornerRadius="7" HorizontalAlignment="Right" Width="246" BorderThickness="1" BorderBrush="#D4DFEF" Background="White" Height="32" Padding="10,0">
           <Grid>
             <TextBlock x:Name="Placeholder" Text="搜索会话或项目" Foreground="#72839B" VerticalAlignment="Center" IsHitTestVisible="False"/>
-            <TextBox x:Name="Search" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center"/>
+            <TextBox x:Name="Search" AutomationProperties.Name="搜索会话或项目" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center"/>
           </Grid>
         </Border>
       </DockPanel>
@@ -174,7 +199,40 @@
     <DockPanel Grid.Row="6" Margin="1,13,1,0">
       <TextBlock x:Name="Scan" VerticalAlignment="Center" Style="{StaticResource Muted}"/>
       <Button x:Name="RetryLog" Content="重试日志" Height="26" Padding="10,2" Margin="12,0,0,0" ToolTip="查看本机续跑记录、错误和下次检查时间"/>
-      <TextBlock Text="关闭窗口后驻留系统托盘" Style="{StaticResource Muted}" HorizontalAlignment="Right"/>
+      <TextBlock Text="关闭窗口后驻留托盘    ·    v2.1.0" Style="{StaticResource Muted}" HorizontalAlignment="Right"/>
     </DockPanel>
+  </Grid>
+  <Grid x:Name="Composer" Visibility="Collapsed" Background="#850F2138" KeyboardNavigation.TabNavigation="Cycle">
+    <Border Background="#F7F9FD" Margin="22" MaxWidth="626" MaxHeight="570" CornerRadius="16" Padding="24,22,14,20">
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/>
+          <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <DockPanel Margin="0,0,10,10">
+          <Border DockPanel.Dock="Right" Background="#DBF4ED" CornerRadius="6" Padding="10,4" VerticalAlignment="Center">
+            <TextBlock x:Name="Capacity" Foreground="#006958" FontSize="13"/>
+          </Border>
+          <TextBlock x:Name="ComposerTitle" FontSize="22" FontWeight="SemiBold"/>
+        </DockPanel>
+        <StackPanel Grid.Row="1" Margin="0,0,10,8">
+          <TextBlock x:Name="Destination" FontWeight="SemiBold" Foreground="#155ABB" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="Rule" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+        <ScrollViewer Grid.Row="2" x:Name="FieldsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+          <StackPanel x:Name="Fields"/>
+        </ScrollViewer>
+        <DockPanel Grid.Row="3" Margin="0,8,10,14">
+          <Button x:Name="AddTask" Content="＋ 添加下一条" Foreground="#155ABB" Background="#E8F1FF" BorderBrush="#CFE2FF"/>
+          <TextBlock x:Name="Validation" Style="{StaticResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </DockPanel>
+        <Border Grid.Row="4" BorderBrush="#DBE4F0" BorderThickness="0,1,0,0" Padding="0,14,0,0" Margin="0,0,10,0">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="Discard" Content="取消" MinWidth="84" Height="38" Margin="0,0,10,0"/>
+            <Button x:Name="Commit" MinWidth="132" Height="38" Background="#185ED6" BorderBrush="#185ED6" Foreground="White" FontWeight="SemiBold"/>
+          </StackPanel>
+        </Border>
+      </Grid>
+    </Border>
   </Grid>
 </Grid>

@@ -3,6 +3,7 @@
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA 'CodexQuotaResumer\v2'),
     [string]$PreviewPath,
     [switch]$PreviewAuto,
+    [switch]$PreviewComposer,
     [switch]$Bundled,
     [switch]$SelfTest
 )
@@ -21,7 +22,8 @@ $snapshot = Join-Path $DataDir 'dashboard.json'
 $commands = Join-Path $DataDir 'commands'
 $panel = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'assets\panel.xaml')))
 $ui = @{ Follow=$panel.FindName('Follow'); RetryLog=$panel.FindName('RetryLog') }
-foreach ($control in 'Status','Badge','Refresh','Banner','Alert','Primary','Secondary','Auto','Manual','Hint','Jobs','Empty','Scan','ToggleAuto','ModeTitle','ModeHelp','Pending','QueueTitle','Search','Placeholder','Conversations','Recent','QueuedScroll') {
+foreach ($control in 'Status','Badge','Refresh','Banner','Alert','Primary','Secondary','Auto','Manual','Hint','Jobs','Empty','Scan','ToggleAuto','ModeTitle','ModeHelp','Pending','QueueTitle','Search','Placeholder','Conversations','Recent','QueuedScroll',
+    'Home','ModeCard','Composer','Capacity','Destination','Rule','ComposerTitle','Fields','FieldsScroll','AddTask','Validation','Discard','Commit') {
     $ui[$control] = $panel.FindName($control)
 }
 
@@ -72,16 +74,27 @@ function Get-Row($Item, $Queued) {
     $label = $labels[$Item.status]
     if ($Item.failure) { $label = '待重试'; $colors = $amber }
     if ($Item.switchToken) { $label = '待确认'; $colors = $amber }
+    if ($Item.sequenceBlocked) { $label = '已暂停'; $colors = $amber }
     $detail = if ($Queued) {
         $when = if ($Item.dueAt) { Format-Moment $Item.dueAt }
         (@($when,$Item.detail) | Where-Object { $_ }) -join '   ·   '
     } else {
         (@($Item.project,(Format-Moment $Item.updatedAt),$Item.pending) | Where-Object { $_ }) -join '   ·   '
     }
+    $title = $Item.title -replace '\s+',' '
+    $display = $title
+    if ($Queued -and $Item.message) {
+        $display = $Item.message -replace '\s+',' '
+        $detail = "$title   ·   $detail"
+    }
     [pscustomobject]@{
-        Id=$Item.id; ThreadId=$Item.threadId; TurnId=$Item.turnId; Title=($Item.title -replace '\s+',' ')
+        Id=$Item.id; ThreadId=$Item.threadId; TurnId=$Item.turnId; Title=$display
+        Full=$(if ($Queued -and $Item.message) { $Item.message } else { $title })
+        Sequence=$(if ($Queued -and $Item.manual -and $Item.sequence) { "$($Item.sequence).  " })
+        PendingCount=[int]$Item.pendingCount
+        ReserveLabel=$(if ($Item.pendingCount) { '追加任务' } else { '预约任务' })
         Token=$Item.switchToken
-        Confirm=$(if ($Queued -and $Item.switchToken) { 'Visible' } else { 'Collapsed' })
+        Confirm=$(if ($Queued -and $Item.switchToken -and -not $Item.sequenceBlocked) { 'Visible' } else { 'Collapsed' })
         CanConfirm=($data.online -and -not $stale -and $data.quota.allowed -eq $true)
         Label=$label; Color=$colors[0]; Badge=$colors[1]; Tint='Transparent'; Detail=$detail
         Reserve=$(if (-not $Queued -and $tabName -eq 'Manual' -and $Item.canReserve) { 'Visible' } else { 'Collapsed' })
@@ -103,10 +116,19 @@ function Set-Conversations {
         $script:lastThreads = $key
     }
     $count = $ui.Conversations.Items.Count
-    $ui.Recent.Text = "近 24 小时   ·   $count 个任务"
+    $ui.Recent.Text = "近 24 小时   ·   $count 个会话"
     $ui.Empty.Visibility = if ($count) { 'Collapsed' } else { 'Visible' }
-    $ui.Empty.Text = if ($term) { '没有匹配的近期任务' } elseif ($data.lastScanAt) { '近 24 小时没有任务' } else { '正在读取会话…' }
+    $ui.Empty.Text = if ($term) { '没有匹配的近期会话' } elseif ($data.lastScanAt) { '近 24 小时没有会话' } else { '正在读取会话…' }
 }
+
+function Update-LayoutSize {
+    $compact = $panel.ActualHeight -lt 680
+    $warning = $ui.Banner.Visibility -eq 'Visible'
+    $ui.QueuedScroll.MaxHeight = if ($compact -or $warning) { 62 } else { 124 }
+    $ui.ModeCard.Visibility = if ($compact -and $warning -and $tabName -eq 'Manual') { 'Collapsed' } else { 'Visible' }
+    $ui.ModeHelp.Visibility = if ($compact -and $warning) { 'Collapsed' } else { 'Visible' }
+}
+$panel.Add_SizeChanged({ Update-LayoutSize })
 
 function Set-View {
     $warnings = @()
@@ -154,8 +176,8 @@ function Set-View {
     $ui.ToggleAuto.IsEnabled = -not $stale -and [bool]$data.owner
     $ui.ToggleAuto.Content = if ($data.automatic) { '关闭全自动' } else { '开启全自动' }
     if ($manual) {
-        $ui.ModeTitle.Text = if ($jobs.Count) { '手动预约' } else { '手动队列为空' }
-        $ui.ModeHelp.Text = '点击「加入队列」，下次额度刷新并确认可用后，向原会话发送一次「继续」。'
+        $ui.ModeTitle.Text = '选择会话，安排下一步'
+        $ui.ModeHelp.Text = '下次额度刷新并确认可用后发送首条任务。同一会话内，上一条完成后才发送下一条。'
         $ui.QueueTitle.Text = "手动队列   ·   $($jobs.Count)"
     } else {
         $ui.ModeTitle.Text = if ($data.automatic) { '正在监控运行中的任务' } else { '全自动已关闭' }
@@ -163,14 +185,106 @@ function Set-View {
         $ui.QueueTitle.Text = "自动续跑   ·   $($jobs.Count)"
     }
     $ui.Pending.Visibility = if ($jobs.Count) { 'Visible' } else { 'Collapsed' }
-    $ui.QueuedScroll.MaxHeight = if ($panel.ActualHeight -lt 680 -or $warnings.Count) { 62 } else { 124 }
+    Update-LayoutSize
     $key = "$tabName|$stale|$($data.online)|$($data.quota.allowed)|" + (ConvertTo-Json -InputObject $jobs -Compress -Depth 4)
     if ($key -ne $script:lastList) {
         $ui.Jobs.ItemsSource = @($jobs | ForEach-Object { Get-Row $_ $true })
         $script:lastList = $key
     }
     Set-Conversations
+    if ($draft) { Update-Composer }
 }
+
+function Update-Composer {
+    $count = $ui.Fields.Children.Count
+    $total = $draft.existing + $count
+    $ui.Capacity.Text = "该会话  $total / 20 条"
+    $ui.AddTask.IsEnabled = $total -lt 20
+    $ui.Commit.Content = "加入队列  ·  $count 条"
+    $problem = ''
+    for ($i = 0; $i -lt $count; $i++) {
+        $field = $ui.Fields.Children[$i]
+        $header = $field.Children[0].Children
+        $text = $field.Children[1].Child
+        $number = $draft.offset + $i + 1
+        $header[0].IsEnabled = $count -gt 1
+        $header[1].Text = "任务 $number"
+        [Windows.Automation.AutomationProperties]::SetName($text,"任务 $number")
+        $length = $text.Text.Trim().Length
+        $header[2].Text = "$length / 16000"
+        $header[2].Foreground = if ($length -gt 16000) { '#A33D2A' } else { '#566C87' }
+        if (-not $problem) {
+            if (-not $length) { $problem = "请填写任务 $number" }
+            elseif ($length -gt 16000) { $problem = "任务 $number 超出 16000 字" }
+        }
+    }
+    if ($stale -or $data.owner -ne $draft.target.owner) { $problem = '连接或账号已变更，请重新打开' }
+    $ui.Validation.Text = if ($problem) { $problem } else { '回车换行，每个输入框是一条任务' }
+    $ui.Validation.Foreground = if ($problem) { '#A33D2A' } else { '#566C87' }
+    $ui.Commit.IsEnabled = -not $problem
+}
+
+function Add-TaskField([string]$Value) {
+    if ($ui.Fields.Children.Count + $draft.existing -ge 20) { return }
+    $field = $panel.Resources['Editor'].LoadContent()
+    $box = $field.Children[1].Child
+    $box.Text = $Value
+    $box.Add_TextChanged({ Update-Composer })
+    $remove = $field.Children[0].Children[0]
+    $remove.Tag = $field
+    $remove.Add_Click({ param($sender,$evt)
+        $ui.Fields.Children.Remove($sender.Tag)
+        Update-Composer
+        [void]$ui.AddTask.Focus()
+    })
+    [void]$ui.Fields.Children.Add($field)
+    Update-Composer
+    $ui.FieldsScroll.ScrollToEnd()
+    [void]$box.Focus()
+    $box.SelectAll()
+}
+
+function Show-Composer($Row, $Target) {
+    $offset = $Row.PendingCount
+    if ($offset -and $Row.ThreadId) {
+        foreach ($job in $data.jobs) {
+            if ($job.threadId -eq $Row.ThreadId -and $job.manual -and $job.sequence -gt $offset) { $offset = $job.sequence }
+        }
+    }
+    $script:draft = @{ offset=$offset; existing=$Row.PendingCount; target=$Target; focus=[Windows.Input.Keyboard]::FocusedElement }
+    $ui.Home.IsEnabled = $false
+    $ui.Composer.Visibility = 'Visible'
+    $ui.Destination.Text = $ui.Destination.ToolTip = $Row.Title
+    $ui.ComposerTitle.Text = if ($draft.existing) { '追加任务' } else { '预约任务' }
+    $ui.Rule.Text = if ($draft.existing) {
+        "已有 $($draft.existing) 条任务。新任务排在队尾，上一条成功后才会继续。"
+    } else { '下次额度刷新并可用后发送第一条。上一条成功后，再按顺序发送下一条。' }
+    Add-TaskField '继续'
+}
+
+function Close-Composer {
+    $ui.Composer.Visibility = 'Collapsed'
+    $ui.Home.IsEnabled = $true
+    $ui.Fields.Children.Clear()
+    if ($draft.focus) { [void]$draft.focus.Focus() }
+    $script:draft = $null
+}
+
+$ui.AddTask.Add_Click({ Add-TaskField '' })
+$ui.Discard.Add_Click({ Close-Composer })
+$ui.Composer.Add_PreviewKeyDown({ param($sender,$evt)
+    if ($evt.Key -eq 'Escape') { $evt.Handled = $true; Close-Composer }
+})
+$ui.Commit.Add_Click({
+    Update-Composer
+    if (-not $ui.Commit.IsEnabled) { return }
+    $draft.target.messages = @(foreach ($field in $ui.Fields.Children) { $field.Children[1].Child.Text.Trim() })
+    if (Write-Command 'reserve' $draft.target) {
+        Close-Composer
+        $script:lastThreads = $script:lastList = $null
+        $ui.QueuedScroll.ScrollToEnd()
+    }
+})
 
 if ($PreviewPath) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -178,7 +292,7 @@ if ($PreviewPath) {
         online=$true; lastScanAt=$now; owner='demo'; automatic=[bool]$PreviewAuto; follow=[bool]$PreviewAuto
         threads=@(
             @{ title='修复行情数据接口'; project='TradingAgents'; status='inProgress'; canReserve=$true; updatedAt=$now }
-            @{ title='完善看板筛选与导出'; project='Dashboard'; status='completed'; pending='已预约'; updatedAt=$now-900 }
+            @{ title='完善看板筛选与导出'; project='Dashboard'; status='completed'; pending='已预约 2 条'; canReserve=$true; pendingCount=2; updatedAt=$now-900 }
             @{ title='整理发布说明'; project='Codex'; status='completed'; canReserve=$true; updatedAt=$now-1800 }
             @{ title='核对数据同步日志'; project='Sync'; status='quota'; canReserve=$true; updatedAt=$now-3600 }
         )
@@ -188,7 +302,7 @@ if ($PreviewPath) {
             secondary=@{ usedPercent=23; windowDurationMins=10080; resetsAt=$now+260000 }
         }
         jobs=@(
-            @{ title='完善看板筛选与导出'; manual=$true; status='waiting'; detail='下次额度刷新后发送「继续」'; dueAt=$now+3600 }
+            @{ title='完善看板筛选与导出'; manual=$true; status='waiting'; sequence=1; message='完善日期和地区筛选，保留上次选择'; detail='等待额度刷新'; dueAt=$now+3600 }
             @{ title='核对数据同步日志'; manual=$false; status='waiting'; detail='已识别额度中断，正在复查' }
         )
     }
@@ -198,8 +312,16 @@ if ($PreviewPath) {
         $data.quota.allowed = $false
         $data.quota.primary.usedPercent = 100
     } else { $data.jobs = @($data.jobs[0]) }
+    if (-not $PreviewAuto) {
+        $data.jobs += @{ title='完善看板筛选与导出'; manual=$true; status='waiting'; sequence=2; message='检查导出的 CSV 文件并补充回归测试'; detail='等待上一条完成' }
+    }
     Set-View
-    $size = [Windows.Size]::new(800,720)
+    if ($PreviewComposer) {
+        Show-Composer $ui.Conversations.Items[0] @{ owner=$data.owner }
+        $ui.Fields.Children[0].Children[1].Child.Text = "检查接口超时的原因。`r`n保留现有的重试策略。"
+        Add-TaskField '运行回归测试，整理修改摘要。'
+    }
+    $size = [Windows.Size]::new(840,770)
     $panel.Measure($size)
     $panel.Arrange([Windows.Rect]::new($size))
     $panel.UpdateLayout()
@@ -227,7 +349,7 @@ function Write-Command($Action, $Id) {
         $command = @{ action=$Action }
         if ($Id) { $command.id = $Id }
         $path = Join-Path $commands ("$([datetime]::UtcNow.Ticks)-$([guid]::NewGuid())")
-        [IO.File]::WriteAllText("$path.tmp",($command | ConvertTo-Json -Compress))
+        [IO.File]::WriteAllText("$path.tmp",($command | ConvertTo-Json -Compress -Depth 5))
         [IO.File]::Move("$path.tmp","$path.json")
         return $true
     } catch {
@@ -348,10 +470,10 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.0.7'
+    $window.Title = 'Codex 续跑助手 2.1.0'
     $window.Content = $panel
-    $window.Width = 816
-    $window.Height = [Math]::Min(768,[Windows.SystemParameters]::WorkArea.Height)
+    $window.Width = 856
+    $window.Height = [Math]::Min(818,[Windows.SystemParameters]::WorkArea.Height)
     $window.MinWidth = 700
     $window.MinHeight = 610
     $window.WindowStartupLocation = 'CenterScreen'
@@ -413,6 +535,10 @@ try {
         }
         if ($stale) { Send-Notice '后台服务尚未连接，请稍后重试。'; return }
         $target = @{owner=$data.owner; threadId=$row.ThreadId; turnId=$row.TurnId; id=$row.Id; token=$row.Token}
+        if ($button.Tag -eq 'reserve') {
+            Show-Composer $row $target
+            return
+        }
         if (Write-Command $button.Tag $target) {
             $button.IsEnabled = $false
             $script:lastThreads = $script:lastList = $null

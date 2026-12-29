@@ -27,16 +27,23 @@ if (values.check) {
   let online = false;
   function publish() {
     const threads = service.threadRows();
-    const jobs = service.jobs.filter(j => ['waiting', 'submitting', 'queued', 'running', 'review'].includes(j.status))
-      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt, switchToken }) =>
+    const visible = service.jobs.filter(j => ['waiting', 'submitting', 'queued', 'running', 'review'].includes(j.status));
+    const groups = new Map();
+    for (const job of visible.filter(j => j.manual)) {
+      if (!groups.has(job.threadId)) groups.set(job.threadId, []);
+      groups.get(job.threadId).push(job);
+    }
+    const jobs = [...visible.filter(j => !j.manual).reverse(), ...Array.from(groups.values()).flat()]
+      .map(({ id, threadId, title, status, detail, updatedAt, dueAt, manual, failure, attempt, switchToken, message, sequence, predecessorId, sequenceBlocked }) =>
         ({ id, threadId, title, status, detail, updatedAt, dueAt, manual: !!manual, failure, attempt,
+          message, sequence, predecessorId, sequenceBlocked,
           switchToken: status === 'waiting' && !service.state.checkSwitch ? switchToken : undefined }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.0.7',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.1.0',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出续跑助手' : service.notice,
-        quota: service.quota, jobs: jobs.reverse() });
+        quota: service.quota, jobs });
     } catch (error) {
       if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
     }

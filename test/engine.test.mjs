@@ -929,3 +929,98 @@ test('unsupported native queue keeps the task for retry and never runs it locall
   assert.equal(r.sends.length, 0);
   assert.ok(!r.calls.includes('thread/resume'));
 });
+
+function reserveMessages(r, messages, threadId = 'a') {
+  const row = r.service.threadRows().find(t => t.threadId === threadId);
+  r.service.command('reserve', { owner: r.service.owner, threadId, turnId: row.turnId, messages });
+}
+
+test('manual messages are submitted one at a time, in order, across restart and append', async () => {
+  const r = rig(false);
+  const events = [];
+  r.service.record = event => events.push(event);
+  await r.tick();
+  reserveMessages(r, ['第一项\n保留换行', '第二项']);
+  await r.tick();
+  assert.equal(r.sends.length, 0, 'the first booking keeps its existing quota window');
+  r.quota.rateLimits.primary.resetsAt = 2400;
+  await r.tick(180);
+  assert.deepEqual(r.sends.map(p => p.input[0].text), ['第一项\n保留换行']);
+  reserveMessages(r, ['第三项']);
+  r.restart();
+  r.latest.a = turn('run1', 'inProgress', null, null);
+  await r.tick();
+  assert.equal(r.sends.length, 1);
+  r.latest.a = turn('run1', 'completed', null, r.time);
+  await r.tick();
+  assert.equal(r.sends.length, 2);
+  r.latest.a = turn('run2', 'completed', null, r.time);
+  await r.tick();
+  assert.deepEqual(r.sends.map(p => p.input[0].text), ['第一项\n保留换行', '第二项', '第三项']);
+  assert.equal(new Set(r.sends.map(p => p.clientUserMessageId)).size, 3);
+  assert.ok(!events.some(event => 'message' in event));
+  assert.ok(!r.calls.some(m => ['thread/resume','thread/queue/start','turn/start'].includes(m)));
+});
+
+test('manual queue tail stays unsent when the head fails, acknowledgement is lost, or the original turn changes', async () => {
+  for (const mode of ['failed', 'lost', 'other']) {
+    const r = rig(false);
+    r.quota = limits(false);
+    await r.tick();
+    reserveMessages(r, ['第一项', '第二项', '第三项']);
+    r.timeout = mode === 'lost';
+    r.quota = limits(true);
+    await r.tick();
+    assert.equal(r.sends.length, 1);
+    if (mode === 'failed') r.latest.a = turn('run1', 'failed', 'internalServerError', r.time);
+    if (mode === 'other') r.latest.a = turn('manually-sent', 'completed', null, r.time);
+    r.restart();
+    await r.tick(1000);
+    assert.equal(r.sends.length, 1, mode);
+    assert.equal(r.state.jobs[1].sequenceBlocked, true, mode);
+    assert.equal(r.state.jobs[2].sequenceBlocked, true, mode);
+  }
+});
+
+test('cancelling an unsent middle task keeps its successor behind the same successful head', async () => {
+  const r = rig(false);
+  r.quota = limits(false);
+  await r.tick();
+  reserveMessages(r, ['头', '移除', '尾']);
+  const middle = r.state.jobs[1];
+  r.service.command('cancel', { owner: r.service.owner, id: middle.id });
+  r.quota = limits(true);
+  await r.tick();
+  assert.equal(r.sends.length, 1);
+  r.latest.a = turn('run1', 'completed', null, r.time);
+  await r.tick();
+  assert.deepEqual(r.sends.map(p => p.input[0].text), ['头', '尾']);
+});
+
+test('a completed first task cannot bypass account-switch confirmation on the next task', async () => {
+  const r = rig(false);
+  r.quota = limits(false);
+  await r.tick();
+  reserveMessages(r, ['A 上第一项', 'B 上第二项']);
+  pick(r, 'followOn');
+  r.quota = limits(true);
+  await r.tick();
+  r.latest.a = turn('run1', 'completed', null, r.time);
+  r.account = 'B';
+  await r.tick();
+  const next = r.state.jobs[1];
+  assert.equal(r.sends.length, 1);
+  assert.ok(next.switchToken);
+  confirmSwitch(r, next);
+  await r.tick();
+  assert.equal(r.sends[1]?.input[0].text, 'B 上第二项');
+});
+
+test('malformed or oversized manual batches do not create partial reservations', async () => {
+  const r = rig(false);
+  await r.tick();
+  for (const messages of [[], ['valid', '  '], ['x'.repeat(16001)], Array(21).fill('x'), 'bad']) {
+    reserveMessages(r, messages);
+    assert.deepEqual(r.state.jobs, []);
+  }
+});

@@ -18,11 +18,14 @@ const titleOf = t => (t.name?.trim() || '会话 ' + t.id.slice(-8)).slice(0, 90)
 const unresolved = turn => turn.status === 'inProgress'
   || (turn.status === 'interrupted' && !turn.completedAt && !isQuota(turn));
 const matchesSource = (job, turn) => turn?.id === job.sourceId
-  && (job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
+  && (job.predecessorId ? turn.status === 'completed'
+    : job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
 const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
 const outstanding = j => waiting(j) || tracking(j);
 const threadFailure = error => [-32603, -32600, 'EPIPE', 'ETIMEDOUT', 'EPROTO'].includes(error.code);
 const DAY = 86400;
+const MAX_MANUAL_TASKS = 20;
+const MAX_MESSAGE_LENGTH = 16000;
 
 export function describeFailure(error) {
   const code = Number.isInteger(error.code) || /^E[A-Z_]{2,24}$/.test(error.code) ? error.code : 'UNKNOWN';
@@ -99,7 +102,10 @@ export class Resumer {
     if (status !== 'waiting') delete job.failure;
     Object.assign(job, { status, detail, updatedAt: this.clock(), dueAt: null }, extra);
     this.save();
-    if (changed) this.record({ ...job, at: job.updatedAt });
+    if (changed) {
+      const { message, ...event } = job;
+      this.record({ ...event, at: job.updatedAt });
+    }
   }
 
   retry(job, error) {
@@ -117,38 +123,71 @@ export class Resumer {
   get jobs() { return this.state.jobs.filter(j => j.owner === this.owner); }
   get automatic() { return !!this.state.autoSince[this.owner]; }
 
+  manualQueue(threadId) {
+    return this.jobs.filter(j => j.threadId === threadId && j.manual && activeJob(j));
+  }
+
   threadRows() {
     const rows = [];
     for (const t of this.threads.values()) {
       const last = this.cache.get(t.id);
       if (!last?.id || !last.user || !last.activity || last.activity < this.clock() - DAY) continue;
       const job = this.state.jobs.find(j => j.threadId === t.id && activeJob(j));
+      const queue = this.manualQueue(t.id);
+      const canAppend = queue.length > 0 && queue.length < MAX_MANUAL_TASKS
+        && !this.state.jobs.some(j => j.threadId === t.id && j.owner !== this.owner && activeJob(j))
+        && !queue.some(j => j.status === 'review' || j.sequenceBlocked);
       rows.push({
         threadId: t.id, title: titleOf(t), project: t.cwd ? basename(t.cwd) : '',
         updatedAt: last.activity, turnId: last.id, status: last.status,
-        canReserve: !job && ['completed', 'quota', 'inProgress'].includes(last.status)
-          && !this.state.jobs.some(j => j.threadId === t.id && j.sourceId === last.id && j.sentAt),
+        canReserve: canAppend || (!job && ['completed', 'quota', 'inProgress'].includes(last.status)
+          && !this.state.jobs.some(j => j.threadId === t.id && j.sourceId === last.id && j.sentAt)),
+        pendingCount: queue.length,
         pending: job ? (job.manual ? '已预约' : '全自动处理中') : null,
       });
     }
     return rows.sort((a,b) => b.updatedAt - a.updatedAt);
   }
 
-  reserve({threadId, turnId}) {
+  reserve({threadId, turnId, messages}) {
+    if (messages !== undefined && (!Array.isArray(messages) || !messages.length || messages.length > MAX_MANUAL_TASKS
+        || messages.some(text => typeof text !== 'string' || !text.trim() || text.length > MAX_MESSAGE_LENGTH))) return;
     const row = this.threadRows().find(t => t.threadId === threadId);
     if (!row?.canReserve || row.turnId !== turnId) return;
+    const queue = this.manualQueue(threadId);
+    if (queue.length && !messages) return;
+    if (queue.length + (messages?.length ?? 1) > MAX_MANUAL_TASKS) return;
     const id = threadId + '/once/' + turnId;
     const old = this.jobs.find(j => j.id === id);
-    if (old && (old.status !== 'cancelled' || old.sentAt)) return;
-    const job = { id, threadId, owner: this.owner, title: row.title, sourceId: turnId, manual: true };
+    const time = this.clock();
+    if (!queue.length && old && (old.status !== 'cancelled' || old.sentAt)) return;
+    const origin = queue.at(-1)?.origin || (this.state.follow ? this.state.linked?.[threadId] : undefined);
+    let predecessor = queue.at(-1);
+    if (predecessor) predecessor.sequence ??= 1;
+    const tasks = (messages ?? ['继续']).map(message => {
+      const task = {
+        id: predecessor ? randomUUID() : id, threadId, owner: this.owner, title: row.title,
+        manual: true, message: messages ? message.trim() : undefined, origin,
+        status: 'waiting', updatedAt: time, notBefore: time, sequence: (predecessor?.sequence ?? 0) + 1,
+      };
+      if (predecessor) Object.assign(task, { predecessorId: predecessor.id, detail: '等待上一项完成' });
+      else task.sourceId = turnId;
+      predecessor = task;
+      return task;
+    });
+    if (queue.length) {
+      this.state.jobs.push(...tasks);
+      this.save();
+      return;
+    }
+    const [job, ...following] = tasks;
     if (old) this.state.jobs.splice(this.state.jobs.indexOf(old), 1, job);
     else this.state.jobs.push(job);
-    const time = this.clock();
-    if (this.state.follow && this.state.linked[threadId]) job.origin = this.state.linked[threadId];
+    this.state.jobs.push(...following);
     const fresh = this.quota && time - this.quota.checkedAt < 65 &&
       ![this.quota.primary, this.quota.secondary].some(w => w?.resetsAt && w.resetsAt <= time);
     const resetAt = fresh ? nextReset(this.quota, time) : null;
-    this.change(job, 'waiting', '下次额度刷新后发送「继续」', {
+    this.change(job, 'waiting', messages ? '下次额度刷新后提交这项任务' : '下次额度刷新后发送「继续」', {
       resetAt, dueAt: resetAt, notBefore: time,
       window: this.quota?.primary?.resetsAt === resetAt ? 'primary' : 'secondary',
       sawLimit: !!fresh && this.quota.allowed === false, bookedWhileRunning: row.status === 'inProgress',
@@ -202,6 +241,10 @@ export class Resumer {
     } else if (action === 'cancel') {
       const job = this.jobs.find(j => j.id === target.id);
       if (job && ['waiting', 'review'].includes(job.status)) {
+        if (job.predecessorId && waiting(job) && !job.sentAt) {
+          const next = this.jobs.find(j => waiting(j) && j.predecessorId === job.id);
+          if (next) next.predecessorId = job.predecessorId;
+        }
         this.change(job, 'cancelled', '已取消续跑');
       }
     }
@@ -260,8 +303,10 @@ export class Resumer {
     const delay = this.jobs.some(waiting) ? 60 : 300;
     this.nextQuota = Math.min(time + delay, (this.quota.reset || Infinity) + 3);
     for (const job of this.jobs.filter(waiting)) {
-      const firstReading = job.manual && !job.resetAt;
-      if (job.manual && !job.resetAt) {
+      if (job.predecessorId && !job.sourceId) continue;
+      const awaitsReset = job.manual && !job.predecessorId;
+      const firstReading = awaitsReset && !job.resetAt;
+      if (awaitsReset && !job.resetAt) {
         job.resetAt = nextReset(this.quota, time);
         if (job.resetAt) this.change(job, 'waiting', job.detail, {
           dueAt: job.resetAt, window: this.quota.primary?.resetsAt === job.resetAt ? 'primary' : 'secondary',
@@ -285,7 +330,7 @@ export class Resumer {
   // Each failed source turn owns exactly one entry, including after cancellation.
   observe(thread, turn, allowNew = true) {
     if (!turn?.id) return;
-    const active = this.jobs.filter(j => j.threadId === thread.id);
+    const active = this.jobs.filter(j => j.threadId === thread.id && (!j.predecessorId || j.sourceId));
     for (const job of active) {
       if (tracking(job)) {
         const mine = turn.id === job.resultId || (job.clientId && turn.items?.some(i => i.clientId === job.clientId));
@@ -330,6 +375,22 @@ export class Resumer {
     this.state.jobs.push(job);
     this.change(job, 'waiting', '额度中断，等待复查');
     this.nextQuota = 0;
+  }
+
+  advanceManualQueue(threadId, turn) {
+    for (const job of this.manualQueue(threadId)) {
+      if (!job.predecessorId || !waiting(job) || job.sourceId) continue;
+      const parent = this.state.jobs.find(j => j.id === job.predecessorId);
+      if (parent?.status === 'completed' && parent.resultId === turn?.id && turn?.status === 'completed') {
+        this.change(job, 'waiting', '上一项已完成，等待提交到 Codex', { sourceId: turn.id, sequenceBlocked: false });
+        continue;
+      }
+      const blocked = !parent || parent.sequenceBlocked || ['review', 'cancelled', 'superseded', 'completed'].includes(parent.status);
+      if (!!job.sequenceBlocked !== blocked) {
+        this.change(job, 'waiting', blocked ? '队列暂停，上一项未确认完成或会话已有新操作' : '等待上一项完成',
+          { sequenceBlocked: blocked });
+      }
+    }
   }
 
   result(job, turn) {
@@ -483,6 +544,7 @@ export class Resumer {
           }
         }
         if (!stillQueued) this.observe(thread, turn, !localOnly.has(thread.id) || !!linked[thread.id] || prior?.turnId === turn?.id);
+        this.advanceManualQueue(thread.id, turn);
         const recent = Math.max(thread.updatedAt, stamp.mtime) > this.clock() - 3600;
         this.cache.set(thread.id, {
           key: stamp.key, until: this.clock() + (recent ? 90 : 3600),
@@ -492,7 +554,7 @@ export class Resumer {
         });
       } catch (error) {
         if (!threadFailure(error)) throw error;
-        for (const job of this.jobs.filter(j => j.threadId === thread.id && waiting(j) && j.notBefore <= this.clock())) {
+        for (const job of this.jobs.filter(j => j.threadId === thread.id && waiting(j) && j.sourceId && j.notBefore <= this.clock())) {
           this.retry(job, error);
         }
         skipped.add(thread.id);
@@ -509,7 +571,7 @@ export class Resumer {
         for (const j of this.jobs.filter(j => j.threadId === id && tracking(j) && j.status !== 'review' && this.clock() - j.sentAt > 120)) {
           this.change(j, 'review', '已提交的会话暂不可见，将继续核对，不重复发送');
         }
-        for (const j of this.jobs.filter(j => waiting(j) && j.threadId === id && j.notBefore <= this.clock())) {
+        for (const j of this.jobs.filter(j => waiting(j) && j.threadId === id && j.sourceId && j.notBefore <= this.clock())) {
           this.retry(j, { stage: 'thread/list', code: 'ENOSESSION', reason: '未找到原会话，请核对登录账号' });
         }
       }
@@ -557,14 +619,14 @@ export class Resumer {
 
   async submit(job) {
     const threadId = job.threadId;
-    const ready = () => waiting(job) && !job.switchToken && job.owner === this.owner && (!job.origin || this.state.follow) && !this.quitting && (job.manual
-      ? job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
+    const ready = () => waiting(job) && job.sourceId && !job.switchToken && job.owner === this.owner && (!job.origin || this.state.follow) && !this.quitting && (job.manual
+      ? job.predecessorId || job.sawLimit || (job.resetAt && this.clock() >= job.resetAt)
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
     const clientId = 'resumer-v2-' + job.sourceId;
     if (!await this.queueClear(job, clientId, ready)) return;
     if (!await this.readQuota() || await this.account() !== job.owner) return;
-    if (job.manual && !job.sawLimit && !job.origin) {
+    if (job.manual && !job.predecessorId && !job.sawLimit && !job.origin) {
       const window = this.quota[job.window];
       if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
     }
@@ -583,7 +645,7 @@ export class Resumer {
     let response;
     try {
       response = await this.reader.request('thread/queue/add', {
-        threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: job.manual ? '继续' : continuation }],
+        threadId, clientUserMessageId: clientId, input: [{ type: 'text', text: job.manual ? job.message ?? '继续' : continuation }],
       });
     } catch (error) {
       if (job.status !== 'submitting') return;
@@ -609,7 +671,7 @@ export class Resumer {
     this.controls();
     if (this.clock() >= this.nextQuota) await this.readQuota();
     if (this.quitting || !this.quota?.allowed) return;
-    const due = this.jobs.filter(j => waiting(j) && !j.switchToken && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
+    const due = this.jobs.filter(j => waiting(j) && j.sourceId && !j.switchToken && !this.skipped.has(j.threadId) && (j.manual || this.automatic) && this.cache.get(j.threadId)?.status !== 'inProgress' && j.notBefore <= this.clock() && listed.has(j.threadId)
       && !busy(listed.get(j.threadId))).sort((a, b) => a.notBefore - b.notBefore);
     for (const job of due) {
       try {
