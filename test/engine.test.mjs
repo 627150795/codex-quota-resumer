@@ -25,9 +25,11 @@ function rig(all = true) {
       if (method === 'thread/list') {
         if (!p.currentAccountOnly) {
           assert.ok(r.state.follow);
-          assert.equal(p.includedThreadIds.length, 1);
+          if (p.includedThreadIds) assert.equal(p.includedThreadIds.length, 1);
         } else if (r.onlyLocal) return { data: [] };
-        const data = r.threads.filter(t => !!t.archived === p.archived && (!p.includedThreadIds || p.includedThreadIds.includes(t.id)));
+        const data = r.threads.filter(t => (!p.currentAccountOnly || !r.foreign?.has(t.id))
+          && !!t.archived === p.archived && (!p.includedThreadIds || p.includedThreadIds.includes(t.id)))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
         const i = Number(p.cursor || 0);
         return { data: data.slice(i, i + 1), nextCursor: i + 1 < data.length ? String(i + 1) : null };
       }
@@ -1023,4 +1025,56 @@ test('malformed or oversized manual batches do not create partial reservations',
     reserveMessages(r, messages);
     assert.deepEqual(r.state.jobs, []);
   }
+});
+
+test('a recent quota failure outside the account list becomes visible and requires confirmation', async () => {
+  const r = rig();
+  await r.tick();
+  pick(r, 'followOn');
+  r.foreign = new Set(['foreign', 'old', 'normal']);
+  for (const id of r.foreign) r.threads.push({ ...thread(id), updatedAt: r.time + 30 });
+  r.latest.foreign = turn('foreign-quota', 'failed', 'usageLimitExceeded', r.time + 20);
+  r.latest.old = turn('old-quota', 'failed', 'usageLimitExceeded', r.time - 1);
+  r.latest.normal = turn('manual-stop', 'interrupted', null, r.time + 20);
+  await r.tick(30);
+  const job = r.state.jobs.find(j => j.threadId === 'foreign');
+  assert.ok(job?.switchToken);
+  assert.ok(r.service.threadRows().some(row => row.threadId === 'foreign'));
+  assert.ok(!r.service.threadRows().some(row => ['old','normal'].includes(row.threadId)));
+  assert.ok(!r.state.jobs.some(j => ['old','normal'].includes(j.threadId)));
+  assert.ok(!r.sends.some(call => call.threadId === 'foreign'));
+  r.restart();
+  await r.tick(60);
+  assert.ok(r.state.jobs.find(j => j.id === job.id)?.switchToken);
+  assert.ok(!r.sends.some(call => call.threadId === 'foreign'));
+  confirmSwitch(r, r.state.jobs.find(j => j.id === job.id));
+  await r.tick();
+  assert.equal(r.sends.filter(call => call.threadId === 'foreign').length, 1);
+  assert.ok(!r.calls.some(m => ['thread/resume','turn/start','thread/queue/start'].includes(m)));
+});
+
+test('discovery respects opt-in and does not clear confirmation after a zero-quota account switch', async () => {
+  const r = rig();
+  await r.tick();
+  r.foreign = new Set(['foreign']);
+  const foreign = { ...thread('foreign'), updatedAt: r.time + 180 };
+  r.threads.push(foreign);
+  r.latest.foreign = turn('quota-unlinked', 'failed', 'usageLimitExceeded', r.time + 60);
+  await r.tick();
+  assert.ok(!r.state.jobs.some(j => j.threadId === foreign.id));
+  pick(r, 'followOn');
+  await r.tick(60);
+  const job = r.state.jobs.find(j => j.threadId === foreign.id);
+  assert.ok(job?.switchToken);
+  r.account = 'B';
+  r.quota = limits(false, 100);
+  await r.tick();
+  const switched = job.switchToken;
+  assert.ok(switched);
+  r.quota = limits(true);
+  await r.tick(65);
+  assert.equal(job.switchToken, switched);
+  assert.ok(!r.sends.some(call => call.threadId === foreign.id));
+  pick(r, 'followOff');
+  assert.equal(job.status, 'cancelled');
 });

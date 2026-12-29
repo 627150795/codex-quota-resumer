@@ -437,7 +437,7 @@ function Sync-Dashboard {
             $next[$job.id] = if ($job.switchToken) { $job.switchToken } elseif ($job.failure) { $job.failure } else { $job.status }
             if ($previous -and $previous[$job.id] -eq $next[$job.id]) { continue }
             if ($job.switchToken) {
-                Send-Notice '账号已切换，旧任务已暂停。点击打开面板，逐项确认续跑。' 'Warning'
+                Send-Notice '有续跑任务需要确认账号。点击打开面板，查看原因并逐项确认。' 'Warning'
             } elseif ($job.failure) {
                 Send-Notice "续跑失败 · $($job.failure)。$(Format-Moment $job.dueAt) 复查，点击查看日志入口。" 'Warning'
             } elseif ($job.status -eq 'review') {
@@ -470,7 +470,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.1.0'
+    $window.Title = 'Codex 续跑助手 2.1.1'
     $window.Content = $panel
     $window.Width = 856
     $window.Height = [Math]::Min(818,[Windows.SystemParameters]::WorkArea.Height)
