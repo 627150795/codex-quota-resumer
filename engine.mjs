@@ -22,6 +22,7 @@ const matchesSource = (job, turn) => turn?.id === job.sourceId
     : job.manual ? turn.status === 'completed' || unresolved(turn) || isQuota(turn) : isQuota(turn));
 const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
 const outstanding = j => waiting(j) || tracking(j);
+const checkingSwitchTurn = j => j.status === 'review' && !!j.switchObservedTurn;
 const crossAccount = j => j.origin || j.localOnly;
 const threadFailure = error => [-32603, -32600, 'EPIPE', 'ETIMEDOUT', 'EPROTO'].includes(error.code);
 const DAY = 86400;
@@ -341,6 +342,12 @@ export class Resumer {
     if (!turn?.id) return;
     const active = this.jobs.filter(j => j.threadId === thread.id && (!j.predecessorId || j.sourceId));
     for (const job of active) {
+      if (checkingSwitchTurn(job)) {
+        if (turn.id === job.switchObservedTurn && turn.status === 'completed') {
+          this.change(job, 'superseded', '换号后出现的新轮次已完成，未补发旧指令');
+        }
+        return;
+      }
       if (tracking(job)) {
         const mine = turn.id === job.resultId || (job.clientId && turn.items?.some(i => i.clientId === job.clientId));
         if (mine) {
@@ -363,6 +370,12 @@ export class Resumer {
         if (job.sourceId === turn.id && unresolved(turn)) return;
         if (job.previousId === turn.id) return; // The new source may appear after the previous one in history.
         if (!matchesSource(job, turn)) {
+          if (job.switchedWhileWaiting && turn.id !== job.sourceId && turn.status !== 'completed') {
+            this.change(job, 'review', '换号后出现未确认完成的新轮次，保留旧任务待核对', {
+              final: true, switchObservedTurn: turn.id, resultId: turn.id, switchToken: undefined,
+            });
+            return;
+          }
           this.change(job, 'superseded', '原会话已更新，无需续跑');
         }
       }
@@ -471,6 +484,7 @@ export class Resumer {
         this.state.switchTurns = Object.fromEntries(Object.entries(this.state.watched || {}).map(([id,w]) => [id,w.turnId]));
         for (const j of this.state.jobs.filter(j => outstanding(j) && (j.owner === owner || j.owner === previous))) {
           j.switchToken = randomUUID();
+          if (waiting(j) && j.sourceId) j.switchedWhileWaiting = true;
         }
         this.record({ at: this.clock(), status: '检测到账号切换', detail: '暂停旧任务，核对新账号额度' });
       }
@@ -506,7 +520,7 @@ export class Resumer {
     }
     const listed = await this.listThreads(true);
     this.threads = listed;
-    const pending = new Set(this.jobs.filter(j => waiting(j) || tracking(j)).map(j => j.threadId));
+    const pending = new Set(this.jobs.filter(j => outstanding(j) || checkingSwitchTurn(j)).map(j => j.threadId));
     // Only look up specific opted-in queue entries outside the account's normal list.
     const watched = this.state.watched || {};
     const localOnly = new Set();
@@ -523,7 +537,7 @@ export class Resumer {
       }
     };
     const linked = this.state.follow && this.automatic ? this.state.linked : {};
-    const extra = new Set([...Object.keys(linked), ...Object.keys(watched), ...this.jobs.filter(j => crossAccount(j) && outstanding(j)).map(j => j.threadId)]);
+    const extra = new Set([...Object.keys(linked), ...Object.keys(watched), ...this.jobs.filter(j => crossAccount(j) && (outstanding(j) || checkingSwitchTurn(j))).map(j => j.threadId)]);
     for (const threadId of extra) {
       if (!this.state.follow || listed.has(threadId)) continue;
       const local = await lookup(threadId, false, false);

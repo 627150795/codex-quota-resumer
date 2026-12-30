@@ -160,7 +160,7 @@ export class CodexClient {
 
     const session = this.#session = { stop, call };
     session.ready = call('initialize', {
-      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.1.1' },
+      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.1.2' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, timeoutMs).then(() => send({ method: 'initialized' })).catch(error => {
       stop(error);

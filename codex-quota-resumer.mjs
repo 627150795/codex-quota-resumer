@@ -39,7 +39,7 @@ if (values.check) {
           message, sequence, predecessorId, sequenceBlocked,
           switchToken: status === 'waiting' && !service.state.checkSwitch ? switchToken : undefined }));
     try {
-      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.1.1',
+      store.publish({ pid: process.pid, updatedAt: now(), online, automatic: service.automatic, quitting: service.quitting, version: '2.1.2',
         threadCount: threads.length, lastScanAt: service.lastScanAt,
         owner: service.owner, follow: !!service.state.follow, threads,
         notice: service.quitting ? '正在退出续跑助手' : service.notice,

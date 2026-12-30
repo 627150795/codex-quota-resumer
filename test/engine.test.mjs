@@ -886,13 +886,38 @@ test('switch to available quota pauses each job across refresh, restart and a se
   assert.ok(r.state.jobs[1].switchToken);
 });
 
-test('switch with unknown quota holds through recovery and manual takeover cancels it',async()=>{
+test('switch with unknown quota holds through recovery and a new unfinished turn keeps the old job for review',async()=>{
   const r=rig();r.quota=limits(false);await r.tick();pick(r,'followOn');
   r.account='B';r.quota=limits(null);await r.tick();
   r.quota=limits(true);await r.tick(65);
   assert.ok(r.job.switchToken);assert.equal(r.sends.length,0);
   r.latest.a=turn('manual','inProgress',null,null);await r.tick();
+  assert.equal(r.job.status,'review');assert.equal(r.sends.length,0);
+  r.latest.a=turn('manual','completed',null,r.time);await r.tick();
   assert.equal(r.job.status,'superseded');assert.equal(r.sends.length,0);
+});
+
+test('isolated switch replay: a replacement turn that aborts retains the original job across restart', async () => {
+  const r = rig();
+  r.quota = limits(false);
+  await r.tick();
+  pick(r, 'followOn');
+  const original = r.job.sourceId;
+  r.account = 'B';
+  r.onlyLocal = true;
+  r.latest.a = turn('desktop-reopened', 'inProgress', null, null);
+  await r.tick();
+  assert.equal(r.job.status, 'review');
+  assert.equal(r.job.sourceId, original);
+  assert.equal(r.job.switchObservedTurn, 'desktop-reopened');
+  r.restart();
+  r.latest.a = turn('desktop-reopened', 'interrupted', null, r.time);
+  r.quota = limits(true);
+  await r.tick(90);
+  assert.equal(r.job.status, 'review');
+  assert.equal(r.job.sourceId, original);
+  assert.equal(r.sends.length, 0);
+  assert.ok(!r.calls.some(m => ['thread/resume', 'turn/start', 'turn/interrupt'].includes(m)));
 });
 
 test('a genuinely exhausted destination still resumes on its natural recovery',async()=>{
