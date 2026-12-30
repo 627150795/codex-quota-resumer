@@ -2,7 +2,36 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { CodexClient } from '../transport.mjs';
+import { CodexClient, desktopResolver } from '../transport.mjs';
+
+test('Windows desktop discovery respects explicit CLI and refreshes on removal or in-place Store upgrade', () => {
+  let now = 0, current = 'v1', probes = 0;
+  const paths = new Set(['v1','v2','v3']);
+  const resolve = desktopResolver(() => { probes++; return current; }, p => paths.has(p), () => now);
+  assert.equal(resolve('pinned'), 'pinned');
+  assert.equal(probes, 0);
+  assert.equal(resolve(), 'v1');
+  assert.equal(resolve(), 'v1');
+  assert.equal(probes, 1);
+  current = 'v2';
+  paths.delete('v1');
+  assert.equal(resolve(), 'v2');
+  current = 'v3';
+  now += 15 * 60000;
+  assert.equal(resolve(), 'v3');
+  assert.equal(resolve('pinned'), 'pinned');
+});
+
+test('Appx failure permits fallback and a later Store discovery', () => {
+  let now = 0;
+  const resolve = desktopResolver(() => {
+    if (!now) throw new Error('Appx unavailable');
+    return 'desktop';
+  }, () => true, () => now);
+  assert.equal(resolve(), undefined);
+  now += 60000;
+  assert.equal(resolve(), 'desktop');
+});
 
 test('the transport refuses writer RPCs before launching Codex', async () => {
   let launches = 0;

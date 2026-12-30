@@ -24,10 +24,12 @@ const activeJob = j => waiting(j) || tracking(j) || j.status === 'review';
 const outstanding = j => waiting(j) || tracking(j);
 const checkingSwitchTurn = j => j.status === 'review' && !!j.switchObservedTurn;
 const crossAccount = j => j.origin || j.localOnly;
-const threadFailure = error => [-32603, -32600, 'EPIPE', 'ETIMEDOUT', 'EPROTO'].includes(error.code);
+const threadFailure = error => [-32603, -32602, -32600, 'EPIPE', 'ETIMEDOUT', 'EPROTO'].includes(error.code);
 const DAY = 86400;
 const MAX_MANUAL_TASKS = 20;
 const MAX_MESSAGE_LENGTH = 16000;
+const accept = message => ({ ok: true, message });
+const reject = message => ({ ok: false, message });
 
 export function describeFailure(error) {
   const code = Number.isInteger(error.code) || /^E[A-Z_]{2,24}$/.test(error.code) ? error.code : 'UNKNOWN';
@@ -142,8 +144,8 @@ export class Resumer {
       rows.push({
         threadId: t.id, title: titleOf(t), project: t.cwd ? basename(t.cwd) : '',
         updatedAt: last.activity, turnId: last.id, status: last.status,
-        canReserve: canAppend || (!job && ['completed', 'quota', 'inProgress'].includes(last.status)
-          && !this.state.jobs.some(j => j.threadId === t.id && j.sourceId === last.id && j.sentAt)),
+        canReserve: !this.skipped?.has(t.id) && (canAppend || (!job && ['completed', 'quota', 'inProgress'].includes(last.status)
+          && !this.state.jobs.some(j => j.threadId === t.id && j.sourceId === last.id && j.sentAt))),
         pendingCount: queue.length,
         pending: job ? (job.manual ? '已预约' : '全自动处理中') : null,
       });
@@ -153,16 +155,18 @@ export class Resumer {
 
   reserve({threadId, turnId, messages}) {
     if (messages !== undefined && (!Array.isArray(messages) || !messages.length || messages.length > MAX_MANUAL_TASKS
-        || messages.some(text => typeof text !== 'string' || !text.trim() || text.length > MAX_MESSAGE_LENGTH))) return;
+        || messages.some(text => typeof text !== 'string' || !text.trim() || text.length > MAX_MESSAGE_LENGTH))) {
+      return reject('任务内容为空或超出长度限制，请检查后重试');
+    }
     const row = this.threadRows().find(t => t.threadId === threadId);
-    if (!row?.canReserve || row.turnId !== turnId) return;
+    if (!row || row.turnId !== turnId) return reject('这条会话已有新进展或暂不可见，请重新选择会话');
     const queue = this.manualQueue(threadId);
-    if (queue.length && !messages) return;
-    if (queue.length + (messages?.length ?? 1) > MAX_MANUAL_TASKS) return;
+    if (queue.length + (messages?.length ?? 1) > MAX_MANUAL_TASKS) return reject('该会话最多可同时预约 20 项，请减少本次任务数');
+    if (!row.canReserve || (queue.length && !messages)) return reject('该会话目前无法预约，请先处理已有任务');
     const id = threadId + '/once/' + turnId;
     const old = this.jobs.find(j => j.id === id);
     const time = this.clock();
-    if (!queue.length && old && (old.status !== 'cancelled' || old.sentAt)) return;
+    if (!queue.length && old && (old.status !== 'cancelled' || old.sentAt)) return reject('这一轮已有预约或发送记录');
     const origin = queue.at(-1)?.origin || (this.state.follow ? this.state.linked?.[threadId] : undefined);
     let predecessor = queue.at(-1);
     if (predecessor) predecessor.sequence ??= 1;
@@ -180,7 +184,7 @@ export class Resumer {
     if (queue.length) {
       this.state.jobs.push(...tasks);
       this.save();
-      return;
+      return accept(`已追加 ${tasks.length} 项任务`);
     }
     const [job, ...following] = tasks;
     if (old) this.state.jobs.splice(this.state.jobs.indexOf(old), 1, job);
@@ -195,6 +199,7 @@ export class Resumer {
       sawLimit: !!fresh && this.quota.allowed === false, bookedWhileRunning: row.status === 'inProgress',
     });
     this.nextQuota = 0;
+    return accept(`已预约 ${tasks.length} 项任务，等待额度恢复`);
   }
 
   command(action, target) {
@@ -204,16 +209,18 @@ export class Resumer {
       for (const j of this.jobs.filter(j => waiting(j) && j.failure)) j.notBefore = this.clock();
       return;
     }
-    if (!this.owner || target?.owner !== this.owner) return;
+    if (!this.owner || target?.owner !== this.owner) return reject('当前账号已变更，请刷新后重新操作');
     if (action === 'reserve') return this.reserve(target);
     if (action === 'confirmSwitch') {
       const job = this.jobs.find(j => j.id === target.id && waiting(j));
-      if (!job?.switchToken || job.switchToken !== target.token || this.quota?.allowed !== true
-          || (job.localOnly && !this.state.follow)) return;
+      if (!job?.switchToken || job.switchToken !== target.token || (job.localOnly && !this.state.follow)) {
+        return reject('任务状态已变更，请刷新后查看');
+      }
+      if (this.quota?.allowed !== true) return reject('当前账号额度尚不可用，请等额度恢复');
       delete job.switchToken;
       this.change(job, 'waiting', '已确认使用当前账号，等待复查原会话');
       this.nextQuota = 0;
-      return;
+      return accept('已确认使用当前账号，助手将复查后提交');
     }
     if (action === 'followOn') {
       if (!this.state.follow) this.state.followSince = this.clock();
@@ -248,13 +255,18 @@ export class Resumer {
       }
     } else if (action === 'cancel') {
       const job = this.jobs.find(j => j.id === target.id);
-      if (job && ['waiting', 'review'].includes(job.status)) {
-        if (job.predecessorId && waiting(job) && !job.sentAt) {
-          const next = this.jobs.find(j => waiting(j) && j.predecessorId === job.id);
-          if (next) next.predecessorId = job.predecessorId;
-        }
-        this.change(job, 'cancelled', '已取消续跑');
+      if (!job || !['waiting', 'review'].includes(job.status)) {
+        return reject('任务状态已变更。已提交的消息可在 Codex 原会话中管理');
       }
+      const wasReview = job.status === 'review';
+      if (job.predecessorId && waiting(job) && !job.sentAt) {
+        const next = this.jobs.find(j => waiting(j) && j.predecessorId === job.id);
+        if (next) next.predecessorId = job.predecessorId;
+      }
+      this.change(job, 'cancelled', '已取消续跑');
+      return accept(wasReview ? '已移除待核对项，已提交的消息请在 Codex 中查看' : '已取消这项预约');
+    } else if (action !== 'autoOn') {
+      return reject('助手不支持此操作');
     }
     if (['autoOn','followOn'].includes(action) && this.automatic && this.state.follow) {
       this.state.watched ??= {};
@@ -263,6 +275,10 @@ export class Resumer {
       }
     }
     this.save();
+    return {
+      followOn: accept('已开启跨账号续跑'), followOff: accept('已关闭跨账号续跑'),
+      autoOn: accept('已开启全自动续跑'), autoOff: accept('已关闭全自动续跑'),
+    }[action];
   }
 
   async account(client = this.reader) {
@@ -343,7 +359,9 @@ export class Resumer {
     const active = this.jobs.filter(j => j.threadId === thread.id && (!j.predecessorId || j.sourceId));
     for (const job of active) {
       if (checkingSwitchTurn(job)) {
-        if (turn.id === job.switchObservedTurn && turn.status === 'completed') {
+        // Keep the evidence for this replacement, without masking unrelated later turns.
+        if (turn.id !== job.switchObservedTurn) continue;
+        if (turn.status === 'completed') {
           this.change(job, 'superseded', '换号后出现的新轮次已完成，未补发旧指令');
         }
         return;
@@ -519,7 +537,6 @@ export class Resumer {
       this.nextQuota = 0;
     }
     const listed = await this.listThreads(true);
-    this.threads = listed;
     const pending = new Set(this.jobs.filter(j => outstanding(j) || checkingSwitchTurn(j)).map(j => j.threadId));
     // Only look up specific opted-in queue entries outside the account's normal list.
     const watched = this.state.watched || {};
@@ -597,6 +614,8 @@ export class Resumer {
           stillQueued = data.some(item => item.clientUserMessageId === queued.clientId);
           if (stillQueued && turn?.id !== queued.sourceId) {
             this.change(queued, 'queued', '会话已有新轮次，请在 Codex 核对已排队的指令');
+          } else if (stillQueued && queued.detail !== '消息仍在 Codex 队列，打开原会话查看待发送消息') {
+            this.change(queued, 'queued', '消息仍在 Codex 队列，打开原会话查看待发送消息');
           }
         }
         if (!stillQueued) this.observe(thread, turn,
@@ -610,9 +629,6 @@ export class Resumer {
           activity: turn?.completedAt || turn?.startedAt || thread.updatedAt,
           status: isQuota(turn) ? 'quota' : busy(thread) || (turn && unresolved(turn)) ? 'inProgress' : turn?.status,
         });
-        if (discovered.has(thread.id) && !this.jobs.some(j => j.threadId === thread.id && activeJob(j))) {
-          listed.delete(thread.id);
-        }
       } catch (error) {
         if (!threadFailure(error)) throw error;
         for (const job of this.jobs.filter(j => j.threadId === thread.id && waiting(j) && j.sourceId && j.notBefore <= this.clock())) {
@@ -654,6 +670,13 @@ export class Resumer {
       }
       if (JSON.stringify(next) !== JSON.stringify(watched)) { this.state.watched = next; this.save(); }
     }
+    // Publish only after cross-account candidates have been checked and filtered.
+    // The tray can read threadRows() while the RPC calls above are pending.
+    for (const id of discovered) {
+      if (!this.jobs.some(j => j.threadId === id && activeJob(j))) listed.delete(id);
+    }
+    if (!this.state.follow) for (const id of localOnly) listed.delete(id);
+    this.threads = listed;
     this.lastScanAt = this.clock();
     const notice = [
       discoveryFailed ? '跨账号近期会话暂时无法查找，将重试' : '',
@@ -688,8 +711,18 @@ export class Resumer {
       : this.automatic);
     if (!ready() || this.clock() < job.notBefore) return;
     const clientId = 'resumer-v2-' + job.sourceId;
+    // Desktop can switch logins before the periodic reader reconnect. Preflight
+    // and submission must use a fresh session and agree on the same owner.
+    const sameOwner = async () => {
+      if (await this.account() === job.owner) return true;
+      this.quota = null;
+      this.nextQuota = 0;
+      return false;
+    };
+    this.reader.reconnect?.();
+    if (!await sameOwner() || !ready()) return;
     if (!await this.queueClear(job, clientId, ready)) return;
-    if (!await this.readQuota() || await this.account() !== job.owner) return;
+    if (!await this.readQuota() || !await sameOwner() || !ready()) return;
     if (job.manual && !job.predecessorId && !job.sawLimit && !job.origin) {
       const window = this.quota[job.window];
       if (!(window?.resetsAt > job.resetAt || window?.usedPercent === 0)) return;
@@ -699,8 +732,8 @@ export class Resumer {
     if (!current) throw Object.assign(new Error(), { stage: 'thread/list', code: 'ENOSESSION', reason: '无法核对原会话' });
     if (!interactive(current) || busy(current)) return;
     if (!await this.queueClear(job, clientId, ready)) return;
-    if (await this.account() !== job.owner || !ready()) return;
     const last = await this.latest(threadId);
+    if (!await sameOwner()) return;
     this.controls();
     if (!ready() || !matchesSource(job, last) || unresolved(last) || !hasUser(last)) return;
 

@@ -23,13 +23,13 @@ $commands = Join-Path $DataDir 'commands'
 $panel = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'assets\panel.xaml')))
 $ui = @{ Follow=$panel.FindName('Follow'); RetryLog=$panel.FindName('RetryLog') }
 foreach ($control in 'Status','Badge','Refresh','Banner','Alert','Primary','Secondary','Auto','Manual','Hint','Jobs','Empty','Scan','ToggleAuto','ModeTitle','ModeHelp','Pending','QueueTitle','Search','Placeholder','Conversations','Recent','QueuedScroll',
-    'Home','ModeCard','Composer','Capacity','Destination','Rule','ComposerTitle','Fields','FieldsScroll','AddTask','Validation','Discard','Commit') {
+    'Feedback','RefreshText','Home','ModeCard','Composer','Capacity','Destination','Rule','ComposerTitle','Fields','FieldsScroll','AddTask','Validation','Discard','Commit') {
     $ui[$control] = $panel.FindName($control)
 }
 
 $tabName = if ($PreviewAuto) { 'Auto' } else { 'Manual' }
 $labels = @{
-    waiting='等待中'; submitting='提交中'; queued='已交接'; running='续跑中'; review='待核对'
+    waiting='等待中'; submitting='提交中'; queued='已排入'; running='续跑中'; review='待核对'
     quota='额度中断'; inProgress='执行中'; interrupted='已中断'; failed='执行失败'; completed='已完成'
 }
 $blue = '#155ABB','#E8F1FF'
@@ -81,6 +81,13 @@ function Get-Row($Item, $Queued) {
     } else {
         (@($Item.project,(Format-Moment $Item.updatedAt),$Item.pending) | Where-Object { $_ }) -join '   ·   '
     }
+    if ($Item.status -eq 'queued') { $detail = "已进入 Codex 原生队列，请在原会话管理。$detail" }
+    if (-not $Queued -and $tabName -eq 'Manual' -and -not $Item.canReserve) {
+        $reason = if ($Item.pendingCount -ge 20) { '队列已满' }
+                  elseif ($Item.status -in 'failed','interrupted') { '请在原会话处理' }
+                  else { '暂不可预约' }
+        $detail += "   ·   $reason"
+    }
     $title = $Item.title -replace '\s+',' '
     $display = $title
     if ($Queued -and $Item.message) {
@@ -95,7 +102,9 @@ function Get-Row($Item, $Queued) {
         ReserveLabel=$(if ($Item.pendingCount) { '追加任务' } else { '预约任务' })
         Token=$Item.switchToken
         Confirm=$(if ($Queued -and $Item.switchToken -and -not $Item.sequenceBlocked) { 'Visible' } else { 'Collapsed' })
-        CanConfirm=($data.online -and -not $stale -and $data.quota.allowed -eq $true)
+        CanAct=$canAct
+        CanCancel=($canWrite -and [bool]$data.owner)
+        CanConfirm=($canAct -and $data.quota.allowed -eq $true)
         Label=$label; Color=$colors[0]; Badge=$colors[1]; Tint='Transparent'; Detail=$detail
         Reserve=$(if (-not $Queued -and $tabName -eq 'Manual' -and $Item.canReserve) { 'Visible' } else { 'Collapsed' })
         Cancel=$(if ($Queued -and $Item.status -in 'waiting','review') { 'Visible' } else { 'Collapsed' })
@@ -106,7 +115,7 @@ function Get-Row($Item, $Queued) {
 function Set-Conversations {
     $term = $ui.Search.Text.Trim()
     $ui.Placeholder.Visibility = if ($term) { 'Collapsed' } else { 'Visible' }
-    $key = "$term|$tabName|" + (ConvertTo-Json -InputObject $data.threads -Compress -Depth 4)
+    $key = "$term|$tabName|$canAct|$($data.owner)|" + (ConvertTo-Json -InputObject $data.threads -Compress -Depth 4)
     if ($key -ne $script:lastThreads) {
         $rows = foreach ($t in $data.threads) {
             if ($term -and "$($t.title) $($t.project) $($t.threadId)".IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
@@ -131,7 +140,16 @@ function Update-LayoutSize {
 $panel.Add_SizeChanged({ Update-LayoutSize })
 
 function Set-View {
+    $script:canWrite = -not $stale -and -not $data.quitting -and -not $pending
+    $script:canAct = $canWrite -and $data.online -and [bool]$data.owner
     $warnings = @()
+    if ($pending) {
+        $delay = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $pending.since
+        if ($delay -ge 12 -or $stale) {
+            Set-Feedback "已等候 $delay 秒，仍在核对结果，请勿重复提交。" $amber[0]
+        }
+    }
+    if (-not $stale -and -not $data.online -and -not $data.notice) { $warnings += '正在连接 Codex，预约暂不可用。请检查登录状态或点击刷新。' }
     $colors = $green
     if ($fault) { $warnings += $fault }
     if ($data.notice) { $warnings += $data.notice }
@@ -150,9 +168,10 @@ function Set-View {
     $ui.Status.Text = $state
     $ui.Status.Foreground = $colors[0]
     $ui.Badge.Background = $colors[1]
-    $ui.Refresh.IsEnabled = -not $stale
+    $ui.Refresh.IsEnabled = $canWrite
+    $ui.RefreshText.Text = if ($pending.action -eq 'refresh') { '扫描中' } else { '刷新' }
     $ui.Follow.IsChecked = [bool]$data.follow
-    $ui.Follow.IsEnabled = -not $stale -and $data.online -and $null -ne $data.follow
+    $ui.Follow.IsEnabled = $canAct -and $null -ne $data.follow
     $ui.Alert.Text = $ui.Alert.ToolTip = $warnings -join '  ·  '
     $ui.Banner.Visibility = if ($warnings.Count) { 'Visible' } else { 'Collapsed' }
     $ui.Primary.Content = Get-Usage $data.quota.primary '主窗口'
@@ -165,16 +184,16 @@ function Set-View {
     $manual = $tabName -eq 'Manual'
     $jobs = @($data.jobs | Where-Object { $_ -and [bool]$_.manual -eq $manual })
     $ui.Manual.Content = "手动预约  $(@($data.jobs | Where-Object manual).Count)"
-    $ui.Auto.Content = if ($data.automatic) { '全自动 · 已开启' } else { '全自动 · 已关闭' }
+    $ui.Auto.Content = "自动队列  $(@($data.jobs | Where-Object { $_ -and -not $_.manual }).Count)"
     foreach ($tab in 'Auto','Manual') {
         $selected = $tab -eq $tabName
         $ui[$tab].Background = if ($selected) { '#185ED6' } else { 'Transparent' }
         $ui[$tab].BorderBrush = 'Transparent'
         $ui[$tab].Foreground = if ($selected) { 'White' } else { $gray[0] }
     }
-    $ui.ToggleAuto.Visibility = if ($manual) { 'Collapsed' } else { 'Visible' }
-    $ui.ToggleAuto.IsEnabled = -not $stale -and [bool]$data.owner
+    $ui.ToggleAuto.IsEnabled = $canAct
     $ui.ToggleAuto.Content = if ($data.automatic) { '关闭全自动' } else { '开启全自动' }
+    $ui.ToggleAuto.ToolTip = if ($data.automatic) { '全自动已开启。关闭会取消等待中的自动续跑。' } else { '全自动已关闭。开启后会监控因额度耗尽而中断的任务。' }
     if ($manual) {
         $ui.ModeTitle.Text = '选择会话，安排下一步'
         $ui.ModeHelp.Text = '下次额度刷新并确认可用后发送首条任务。同一会话内，上一条完成后才发送下一条。'
@@ -186,7 +205,7 @@ function Set-View {
     }
     $ui.Pending.Visibility = if ($jobs.Count) { 'Visible' } else { 'Collapsed' }
     Update-LayoutSize
-    $key = "$tabName|$stale|$($data.online)|$($data.quota.allowed)|" + (ConvertTo-Json -InputObject $jobs -Compress -Depth 4)
+    $key = "$tabName|$canAct|$canWrite|$($data.owner)|$($data.quota.allowed)|" + (ConvertTo-Json -InputObject $jobs -Compress -Depth 4)
     if ($key -ne $script:lastList) {
         $ui.Jobs.ItemsSource = @($jobs | ForEach-Object { Get-Row $_ $true })
         $script:lastList = $key
@@ -199,7 +218,8 @@ function Update-Composer {
     $count = $ui.Fields.Children.Count
     $total = $draft.existing + $count
     $ui.Capacity.Text = "该会话  $total / 20 条"
-    $ui.AddTask.IsEnabled = $total -lt 20
+    $ui.AddTask.IsEnabled = $total -lt 20 -and -not $pending
+    $ui.Discard.IsEnabled = -not $pending
     $ui.Commit.Content = "加入队列  ·  $count 条"
     $problem = ''
     for ($i = 0; $i -lt $count; $i++) {
@@ -207,7 +227,8 @@ function Update-Composer {
         $header = $field.Children[0].Children
         $text = $field.Children[1].Child
         $number = $draft.offset + $i + 1
-        $header[0].IsEnabled = $count -gt 1
+        $header[0].IsEnabled = $count -gt 1 -and -not $pending
+        $text.IsReadOnly = [bool]$pending
         $header[1].Text = "任务 $number"
         [Windows.Automation.AutomationProperties]::SetName($text,"任务 $number")
         $length = $text.Text.Trim().Length
@@ -218,10 +239,22 @@ function Update-Composer {
             elseif ($length -gt 16000) { $problem = "任务 $number 超出 16000 字" }
         }
     }
-    if ($stale -or $data.owner -ne $draft.target.owner) { $problem = '连接或账号已变更，请重新打开' }
-    $ui.Validation.Text = if ($problem) { $problem } else { '回车换行，每个输入框是一条任务' }
-    $ui.Validation.Foreground = if ($problem) { '#A33D2A' } else { '#566C87' }
-    $ui.Commit.IsEnabled = -not $problem
+    $live = $data.threads | Where-Object { $_.threadId -eq $draft.target.threadId } | Select-Object -First 1
+    if ($stale -or -not $data.online) { $problem = '暂时离线，恢复连接后可再次检查。' }
+    elseif ($data.owner -ne $draft.target.owner) { $problem = '账号已切换，请切回原账号。' }
+    elseif (-not $live.canReserve -or $live.turnId -ne $draft.target.turnId -or [int]$live.pendingCount -ne $draft.existing) {
+        $problem = '会话或队列已变化，请保存内容并重新选择会话。'
+    }
+    if ($pending) {
+        $ui.Validation.Text = $ui.Feedback.Text
+        $ui.Validation.Foreground = $ui.Feedback.Foreground
+        $ui.Commit.Content = '等待确认…'
+    } else {
+        $ui.Validation.Text = if ($problem) { $problem } elseif ($draft.error) { $draft.error } else { '回车换行，每个输入框是一条任务' }
+        $ui.Validation.Foreground = if ($problem -or $draft.error) { '#A33D2A' } else { '#566C87' }
+    }
+    $ui.Validation.ToolTip = $ui.Validation.Text
+    $ui.Commit.IsEnabled = -not $problem -and $canAct
 }
 
 function Add-TaskField([string]$Value) {
@@ -229,7 +262,7 @@ function Add-TaskField([string]$Value) {
     $field = $panel.Resources['Editor'].LoadContent()
     $box = $field.Children[1].Child
     $box.Text = $Value
-    $box.Add_TextChanged({ Update-Composer })
+    $box.Add_TextChanged({ $draft.error = ''; Update-Composer })
     $remove = $field.Children[0].Children[0]
     $remove.Tag = $field
     $remove.Add_Click({ param($sender,$evt)
@@ -273,25 +306,44 @@ function Close-Composer {
 $ui.AddTask.Add_Click({ Add-TaskField '' })
 $ui.Discard.Add_Click({ Close-Composer })
 $ui.Composer.Add_PreviewKeyDown({ param($sender,$evt)
-    if ($evt.Key -eq 'Escape') { $evt.Handled = $true; Close-Composer }
+    if (-not $pending -and $evt.Key -eq 'Escape') { $evt.Handled = $true; Close-Composer }
 })
 $ui.Commit.Add_Click({
     Update-Composer
     if (-not $ui.Commit.IsEnabled) { return }
     $draft.target.messages = @(foreach ($field in $ui.Fields.Children) { $field.Children[1].Child.Text.Trim() })
-    if (Write-Command 'reserve' $draft.target) {
-        Close-Composer
-        $script:lastThreads = $script:lastList = $null
-        $ui.QueuedScroll.ScrollToEnd()
-    }
+    [void](Write-Command 'reserve' $draft.target)
 })
+
+function Set-Feedback($Message, $Color) {
+    $ui.Feedback.Text = $ui.Feedback.ToolTip = $Message
+    $ui.Feedback.Foreground = $Color
+}
+
+function Receive-Result {
+    if (-not $pending -or -not $data.commandResults) { return }
+    $result = $data.commandResults.($pending.requestId)
+    if ($null -eq $result -or $result.ok -isnot [bool]) { return }
+    $action = $pending.action
+    $script:pending = $null
+    if ($result.ok) {
+        Set-Feedback $result.message $green[0]
+        if ($action -eq 'reserve') {
+            Close-Composer
+            $ui.QueuedScroll.ScrollToEnd()
+        }
+    } else {
+        Set-Feedback $result.message $amber[0]
+        if ($action -eq 'reserve') { $draft.error = $result.message }
+    }
+}
 
 if ($PreviewPath) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $data = @{
         online=$true; lastScanAt=$now; owner='demo'; automatic=[bool]$PreviewAuto; follow=[bool]$PreviewAuto
         threads=@(
-            @{ title='修复行情数据接口'; project='TradingAgents'; status='inProgress'; canReserve=$true; updatedAt=$now }
+            @{ threadId='demo'; turnId='demo'; title='修复行情数据接口'; project='TradingAgents'; status='inProgress'; canReserve=$true; updatedAt=$now }
             @{ title='完善看板筛选与导出'; project='Dashboard'; status='completed'; pending='已预约 2 条'; canReserve=$true; pendingCount=2; updatedAt=$now-900 }
             @{ title='整理发布说明'; project='Codex'; status='completed'; canReserve=$true; updatedAt=$now-1800 }
             @{ title='核对数据同步日志'; project='Sync'; status='quota'; canReserve=$true; updatedAt=$now-3600 }
@@ -317,7 +369,7 @@ if ($PreviewPath) {
     }
     Set-View
     if ($PreviewComposer) {
-        Show-Composer $ui.Conversations.Items[0] @{ owner=$data.owner }
+        Show-Composer $ui.Conversations.Items[0] @{ owner=$data.owner; threadId='demo'; turnId='demo' }
         $ui.Fields.Children[0].Children[1].Child.Text = "检查接口超时的原因。`r`n保留现有的重试策略。"
         Add-TaskField '运行回归测试，整理修改摘要。'
     }
@@ -346,16 +398,29 @@ function Read-Dashboard {
 
 function Write-Command($Action, $Id) {
     try {
-        $command = @{ action=$Action }
+        if ($Action -ne 'quit' -and $pending) { return $false }
+        $command = @{ action=$Action; requestId=[guid]::NewGuid().ToString() }
         if ($Id) { $command.id = $Id }
         $path = Join-Path $commands ("$([datetime]::UtcNow.Ticks)-$([guid]::NewGuid())")
         [IO.File]::WriteAllText("$path.tmp",($command | ConvertTo-Json -Compress -Depth 5))
         [IO.File]::Move("$path.tmp","$path.json")
-        return $true
     } catch {
         [void][Windows.MessageBox]::Show("命令写入失败。$($_.Exception.Message)",$window.Title)
         return $false
     }
+    if ($Action -ne 'quit') {
+        $script:pending = @{ action=$Action; requestId=$command.requestId; since=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+        $progress = switch ($Action) {
+            'refresh' { '正在扫描会话并检查额度…' }
+            'reserve' { '等待后台确认入队，请勿重复提交…' }
+            'cancel' { '正在取消任务…' }
+            'confirmSwitch' { '正在核对账号和任务…' }
+            default { '正在更新设置…' }
+        }
+        Set-Feedback $progress $blue[0]
+        Set-View
+    }
+    return $true
 }
 
 function Show-Panel {
@@ -401,13 +466,6 @@ function Sync-Dashboard {
             if ($Bundled) { $node = Join-Path $PSScriptRoot 'runtime\node.exe' }
             elseif (-not [IO.File]::Exists($node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
             $entry = Join-Path $PSScriptRoot 'codex-quota-resumer.mjs'
-            if (-not $env:CODEX_RESUMER_CLI) {
-                $package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($package.InstallLocation) {
-                    $cli = Join-Path $package.InstallLocation 'app\resources\codex.exe'
-                    if ([IO.File]::Exists($cli)) { $env:CODEX_RESUMER_CLI = $cli }
-                }
-            }
             $argsList = '"{0}" --data-dir "{1}"' -f $entry,$DataDir.TrimEnd('\')
             $script:worker = Start-Process -FilePath $node -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
             $process = $worker
@@ -416,6 +474,9 @@ function Sync-Dashboard {
         if (-not $process) { $script:fault = '后台服务已退出，稍后自动重试。请检查 Node.js 和 Codex CLI。' }
         elseif (-not $data.updatedAt) { $script:fault = '等待后台服务启动…' }
         elseif ($stale) { $script:fault = '服务心跳已过期，当前显示上次记录。' }
+        elseif ($data.scanStartedAt -and $now - $data.scanStartedAt -gt 180) {
+            $script:fault = '本轮扫描已超过 3 分钟。当前会话和额度信息可能过期。'
+        }
         elseif ($data.online -and $data.lastScanAt -and $now - $data.lastScanAt -gt 180) {
             $script:fault = '超过 3 分钟未完成扫描，续跑可能延迟。请查看重试日志。'
         }
@@ -452,6 +513,7 @@ function Sync-Dashboard {
         } elseif (-not $data.notice) { $script:offlineNotified = $false }
         $script:previous = $next
     }
+    Receive-Result
     Set-View
     $tray.Text = "$($window.Title) · $($ui.Status.Text)"
 }
@@ -470,7 +532,7 @@ if (-not $created) {
 try {
     [void][IO.Directory]::CreateDirectory($commands)
     $window = [Windows.Window]::new()
-    $window.Title = 'Codex 续跑助手 2.1.2'
+    $window.Title = 'Codex 续跑助手 2.1.3'
     $window.Content = $panel
     $window.Width = 856
     $window.Height = [Math]::Min(818,[Windows.SystemParameters]::WorkArea.Height)
@@ -494,7 +556,7 @@ try {
     $menu.Items.Add('打开续跑面板').Add_Click({ Show-Panel })
     $ui.RetryLog.Add_Click({ Open-RetryLog })
     $menu.Items.Add('退出自动续跑').Add_Click({
-        if ((-not $data.pid -and -not $worker) -or (Write-Command 'quit')) {
+        if ((-not $data.pid -and -not $worker) -or (Write-Command 'quit' @{ instanceId=$data.instanceId })) {
             $timer.Stop()
             [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
         }
@@ -502,6 +564,7 @@ try {
     $tray.ContextMenuStrip = $menu
     $tray.Visible = -not $SelfTest
     $ui.Follow.Add_Click({
+        $owner = $data.owner
         $enable = $ui.Follow.IsChecked
         $ui.Follow.IsChecked = [bool]$data.follow
         if ($enable) {
@@ -509,15 +572,19 @@ try {
             if ($answer -ne 'Yes') { return }
         }
         $action = if ($enable) { 'followOn' } else { 'followOff' }
-        if (Write-Command $action @{owner=$data.owner}) { $ui.Follow.IsEnabled = $false }
+        if (Write-Command $action @{owner=$owner}) { $ui.Follow.IsEnabled = $false }
     })
     foreach ($name in 'Auto','Manual') {
         $ui[$name].Add_Click({ param($sender,$ev) $script:tabName = $sender.Name; Set-View })
     }
     $ui.Search.Add_TextChanged({ Set-Conversations })
     $ui.ToggleAuto.Add_Click({
+        $owner = $data.owner
         $action = if ($data.automatic) { 'autoOff' } else { 'autoOn' }
-        if (Write-Command $action @{owner=$data.owner}) { $ui.ToggleAuto.IsEnabled = $false }
+        if ($data.automatic -and ($data.jobs | Where-Object { -not $_.manual -and $_.status -eq 'waiting' })) {
+            if ([Windows.MessageBox]::Show($window,'关闭后会取消等待中的自动续跑。确定关闭吗？',$window.Title,'YesNo','Warning','No') -ne 'Yes') { return }
+        }
+        [void](Write-Command $action @{owner=$owner})
     })
     $ui.Refresh.Add_Click({ if (Write-Command 'refresh') { $ui.Refresh.IsEnabled = $false } })
     $rowClick = [Windows.RoutedEventHandler]{
@@ -533,16 +600,18 @@ try {
             }
             return
         }
-        if ($stale) { Send-Notice '后台服务尚未连接，请稍后重试。'; return }
+        if (-not $canWrite -or -not $button.IsEnabled) { return }
         $target = @{owner=$data.owner; threadId=$row.ThreadId; turnId=$row.TurnId; id=$row.Id; token=$row.Token}
         if ($button.Tag -eq 'reserve') {
             Show-Composer $row $target
             return
         }
-        if (Write-Command $button.Tag $target) {
-            $button.IsEnabled = $false
-            $script:lastThreads = $script:lastList = $null
+        if ($button.Tag -eq 'cancel') {
+            $title = $row.Title.Substring(0,[Math]::Min(90,$row.Title.Length))
+            $question = "确定$($row.Dismiss)「$title」？已交给 Codex 的任务需在原会话处理。"
+            if ([Windows.MessageBox]::Show($window,$question,$window.Title,'YesNo','Warning','No') -ne 'Yes') { return }
         }
+        [void](Write-Command $button.Tag $target)
     }
     $ui.Jobs.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $rowClick)
     $ui.Conversations.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $rowClick)

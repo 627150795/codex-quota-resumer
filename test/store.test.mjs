@@ -39,3 +39,28 @@ test('retry log records local time, stage and due date, excluding titles, prompt
   assert.match(log, /abc.*第2次.*thread\/resume ETIMEDOUT.*下次检查/);
   assert.doesNotMatch(log, /secret/);
 });
+
+test('command acknowledgment and queue mutation survive replay of the same request file', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'resumer-command-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const control = join(dir, 'commands', 'reserve.json');
+  const requestId = 'e0749404-e1ec-43b1-99c3-073059ee0f82';
+  const raw = JSON.stringify({ action: 'reserve', id: { messages: ['one', 'two'] }, requestId });
+  const store = openStore(dir);
+  writeFileSync(control, raw);
+  store.drain((action, target, request) => {
+    assert.equal(request, requestId);
+    store.state.jobs.push(...target.messages);
+    store.save();
+    return { ok: true, message: '两项已加入队列' };
+  });
+  store.close();
+
+  const restarted = openStore(dir);
+  try {
+    writeFileSync(control, raw);
+    restarted.drain(() => assert.fail('committed command was replayed'));
+    assert.deepEqual(restarted.state.jobs, ['one', 'two']);
+    assert.deepEqual(restarted.commandResults[requestId], { ok: true, message: '两项已加入队列' });
+  } finally { restarted.close(); }
+});

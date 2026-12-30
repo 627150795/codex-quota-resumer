@@ -920,6 +920,62 @@ test('isolated switch replay: a replacement turn that aborts retains the origina
   assert.ok(!r.calls.some(m => ['thread/resume', 'turn/start', 'turn/interrupt'].includes(m)));
 });
 
+test('an unresolved switch review does not hide later independent quota failures', async () => {
+  const r = rig();
+  r.quota = limits(false);
+  await r.tick();
+  pick(r, 'followOn');
+  r.account = 'B';
+  r.quota = limits(true);
+  r.latest.a = turn('reopened', 'inProgress', null, null);
+  await r.tick();
+  assert.equal(r.job.status, 'review');
+  r.restart();
+  // The replacement completed between scans. Only the subsequent turn is visible.
+  r.latest.a = turn('later', 'failed', 'usageLimitExceeded', r.time);
+  await r.tick();
+  assert.equal(r.state.jobs[1]?.sourceId, 'later');
+  await r.tick();
+  assert.deepEqual(r.sends.map(s => s.clientUserMessageId), ['resumer-v2-later']);
+  r.latest.a = turn('run1', 'completed', null, r.time);
+  await r.tick();
+  assert.equal(r.job.status, 'review');
+  assert.equal(r.job.switchObservedTurn, 'reopened');
+  assert.equal(r.state.jobs[1].status, 'completed');
+});
+
+test('a switch during the final history read invalidates the dispatch and requires confirmation', async () => {
+  const r = rig();
+  await r.tick();
+  pick(r, 'followOn');
+  const request = r.request;
+  let reads = 0;
+  r.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'thread/turns/list' && ++reads === 2) r.account = 'B';
+    return result;
+  };
+  await r.tick();
+  assert.equal(r.sends.length, 0);
+  assert.equal(r.job.status, 'waiting');
+  await r.tick();
+  assert.ok(r.job.switchToken);
+  assert.equal(r.sends.length, 0);
+});
+
+test('a cached CLI login cannot authorize a dispatch after a desktop account change', async () => {
+  const r = rig();
+  let desktop = r.account;
+  r.reconnect = () => { r.account = desktop; };
+  await r.tick();
+  pick(r, 'followOn');
+  desktop = 'B';
+  await r.tick();
+  assert.equal(r.sends.length, 0);
+  await r.tick();
+  assert.ok(r.job.switchToken);
+});
+
 test('a genuinely exhausted destination still resumes on its natural recovery',async()=>{
   const r=rig();r.quota=limits(false,100);await r.tick();pick(r,'followOn');
   r.account='B';await r.tick();assert.equal(r.sends.length,0);
@@ -939,6 +995,7 @@ test('an unloaded session queues once without loading, starting, or interrupting
   r.pending = [{ clientUserMessageId: r.sends[0].clientUserMessageId }];
   await r.tick(600);
   assert.equal(r.job.status, 'queued');
+  assert.match(r.job.detail, /仍在 Codex 队列/);
   assert.equal(r.sends.length, 1);
   assert.ok(!r.calls.some(method => ['thread/resume', 'turn/start', 'thread/queue/start', 'turn/interrupt'].includes(method)));
 });
@@ -1102,4 +1159,33 @@ test('discovery respects opt-in and does not clear confirmation after a zero-quo
   assert.ok(!r.sends.some(call => call.threadId === foreign.id));
   pick(r, 'followOff');
   assert.equal(job.status, 'cancelled');
+});
+
+test('an unverified cross-account scan candidate never appears in the command view', async () => {
+  const r = rig();
+  await r.tick();
+  pick(r, 'followOn');
+  r.foreign = new Set(['foreign']);
+  r.threads.push({ ...thread('foreign'), updatedAt: r.time + 1 });
+  r.latest.foreign = turn('ordinary', 'completed', null, r.time);
+  r.service.cache.set('foreign', { user: true, id: 'ordinary', activity: r.time, status: 'completed' });
+  const request = r.request;
+  let queried = false;
+  let failRead = false;
+  r.request = async (method, params) => {
+    if (method === 'thread/turns/list' && params.threadId === 'foreign') {
+      queried = true;
+      assert.ok(!r.service.threadRows().some(row => row.threadId === 'foreign'));
+      if (failRead) throw Object.assign(new Error('fixture invalid thread'), { code: -32602 });
+    }
+    return request(method, params);
+  };
+  await r.tick();
+  assert.ok(queried);
+  assert.ok(!r.service.threadRows().some(row => row.threadId === 'foreign'));
+  r.threads[1].updatedAt = r.time + 1;
+  failRead = true;
+  await r.tick();
+  assert.ok(!r.service.threadRows().some(row => row.threadId === 'foreign'));
+  assert.equal(r.sends.length, 1, 'one invalid thread must not block the healthy due job');
 });

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,12 +14,47 @@ function failure(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+function storeCli() {
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const command = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' +
+    'Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation';
+  const root = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', command], {
+    timeout: 5000, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  return root && join(root, 'app', 'resources', 'codex.exe');
+}
+
+// The Store may retain the old package directory for a while after an update.
+export function desktopResolver(discover = storeCli, exists = existsSync, clock = Date.now) {
+  let cached, refreshAt = 0;
+  return override => {
+    if (override) return override;
+    const now = clock();
+    if (cached && !exists(cached)) { cached = undefined; refreshAt = 0; }
+    if (now >= refreshAt) {
+      refreshAt = now + 60000;
+      try {
+        const cli = discover();
+        if (cli && exists(cli)) {
+          cached = cli;
+          refreshAt = now + 15 * 60000;
+        }
+      } catch { /* Appx is optional. Retain a working package or try the local CLI. */ }
+    }
+    return cached;
+  };
+}
+
+const resolveDesktop = desktopResolver();
+
 function launchCodex() {
   const args = ['app-server', '--stdio'];
   // Never pass arguments through cmd.exe. Run the npm shim's JS entry directly.
   const options = { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] };
-  if (process.env.CODEX_RESUMER_CLI) return spawn(process.env.CODEX_RESUMER_CLI, args, options);
-  if (process.platform !== 'win32') return spawn('codex', args, options);
+  const override = process.env.CODEX_RESUMER_CLI;
+  if (process.platform !== 'win32') return spawn(override || 'codex', args, options);
+  const selected = resolveDesktop(override);
+  if (selected) return spawn(selected, args, options);
   const desktop = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin', 'codex.exe');
   if (desktop && existsSync(desktop)) return spawn(desktop, args, options);
   for (const entry of (process.env.PATH || '').split(delimiter)) {
@@ -160,7 +195,7 @@ export class CodexClient {
 
     const session = this.#session = { stop, call };
     session.ready = call('initialize', {
-      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.1.2' },
+      clientInfo: { name: 'codex-quota-resumer', title: 'Codex 自动续跑', version: '2.1.3' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, timeoutMs).then(() => send({ method: 'initialized' })).catch(error => {
       stop(error);
